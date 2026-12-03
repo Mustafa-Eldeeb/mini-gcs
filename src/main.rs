@@ -45,7 +45,47 @@ enum TelemetryEvent {
         lon: f64,
         alt_m: f64,
     },
-    ConnectionError(String),
+    // Reports the state of the transport itself (socket / recv errors)
+    Transport(TransportEvent),
+}
+
+// What the receiver thread knows about the connection underneath the telemetry
+#[derive(Debug, Clone, PartialEq)]
+enum TransportEvent {
+    // A connection attempt is in progress
+    Connecting,
+    // The transport is up. This is NOT proof that an autopilot is reachable:
+    // a UDP socket binds successfully even with nothing on the network.
+    Up,
+    // Backing off before the next connection attempt
+    Reconnecting,
+    // A connect or recv error; the receiver keeps retrying after reporting it
+    Failed(String),
+}
+
+// Transport state as remembered by the UI
+#[derive(Debug, Clone, PartialEq)]
+enum TransportState {
+    Connecting,
+    Up,
+    Reconnecting,
+    Failed,
+}
+
+// An event together with the time the receiver thread saw it, so the UI can
+// compute ages from real arrival times instead of when the queue was drained.
+struct Event {
+    received_at: Instant,
+    kind: TelemetryEvent,
+}
+
+impl Event {
+    fn now(kind: TelemetryEvent) -> Self {
+        Self {
+            received_at: Instant::now(),
+            kind,
+        }
+    }
 }
 
 // Counters shared between the receiver thread and the UI
@@ -79,19 +119,41 @@ enum LinkState {
     Waiting,
     Connected,
     Lost,
+    Reconnecting,
+    ConnectionError,
 }
 
-fn link_state(last_heartbeat: Option<Instant>, now: Instant) -> LinkState {
-    match last_heartbeat {
-        None => LinkState::Waiting,
-        Some(t) if now.duration_since(t) <= LINK_TIMEOUT => LinkState::Connected,
-        Some(_) => LinkState::Lost,
+// Combines heartbeat freshness with the transport state. A failed or
+// reconnecting transport outranks any previously seen heartbeat.
+fn link_state(
+    last_heartbeat: Option<Instant>,
+    transport: &TransportState,
+    now: Instant,
+) -> LinkState {
+    match transport {
+        TransportState::Failed => LinkState::ConnectionError,
+        TransportState::Reconnecting => LinkState::Reconnecting,
+        TransportState::Connecting => LinkState::Waiting,
+        TransportState::Up => match last_heartbeat {
+            None => LinkState::Waiting,
+            Some(t) if now.duration_since(t) <= LINK_TIMEOUT => LinkState::Connected,
+            Some(_) => LinkState::Lost,
+        },
     }
 }
 
+// Bounded exponential backoff: 250 ms, 500 ms, 1 s, 2 s, then capped at 4 s
+fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    Duration::from_millis(250_u64 << shift)
+}
+
+// Consecutive recv errors after which the socket is torn down and reconnected
+const MAX_RECV_ERRORS_BEFORE_RECONNECT: u32 = 5;
+
 // Sends without ever blocking: if the UI is behind and the channel is full, the event is
 // dropped and counted. Returns false when the UI side is gone and the thread should stop.
-fn forward(tx: &mpsc::SyncSender<TelemetryEvent>, event: TelemetryEvent, stats: &Stats) -> bool {
+fn forward(tx: &mpsc::SyncSender<Event>, event: Event, stats: &Stats) -> bool {
     match tx.try_send(event) {
         Ok(()) => true,
         Err(mpsc::TrySendError::Full(_)) => {
@@ -102,28 +164,68 @@ fn forward(tx: &mpsc::SyncSender<TelemetryEvent>, event: TelemetryEvent, stats: 
     }
 }
 
-fn spawn_receiver(tx: mpsc::SyncSender<TelemetryEvent>, stats: Arc<Stats>) {
+fn spawn_receiver(tx: mpsc::SyncSender<Event>, stats: Arc<Stats>) {
     thread::spawn(move || {
-        let conn = match mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550") {
-            Ok(conn) => conn,
-            Err(e) => {
-                // Tell the UI why there is no data, instead of dying silently in this thread
-                let _ = tx.try_send(TelemetryEvent::ConnectionError(format!("{e:?}")));
+        let mut attempt: u32 = 0;
+        loop {
+            let phase = if attempt == 0 {
+                TransportEvent::Connecting
+            } else {
+                TransportEvent::Reconnecting
+            };
+            if !forward(&tx, Event::now(TelemetryEvent::Transport(phase)), &stats) {
                 return;
             }
-        };
-        loop {
-            match conn.recv() {
-                Ok((_header, msg)) => {
-                    stats.received.fetch_add(1, Ordering::Relaxed);
-                    let Some(event) = parse(msg) else { continue };
-                    if !forward(&tx, event, &stats) {
-                        break;
-                    }
-                }
+            match mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550") {
                 Err(e) => {
-                    eprintln!("recv error: {e:?}");
-                    thread::sleep(Duration::from_millis(100));
+                    // Report through the same channel as telemetry, then back off and retry
+                    let event = Event::now(TelemetryEvent::Transport(TransportEvent::Failed(
+                        format!("{e:?}"),
+                    )));
+                    if !forward(&tx, event, &stats) {
+                        return;
+                    }
+                    thread::sleep(backoff_delay(attempt));
+                    attempt = attempt.saturating_add(1);
+                }
+                Ok(conn) => {
+                    attempt = 0;
+                    if !forward(
+                        &tx,
+                        Event::now(TelemetryEvent::Transport(TransportEvent::Up)),
+                        &stats,
+                    ) {
+                        return;
+                    }
+                    let mut recv_errors: u32 = 0;
+                    loop {
+                        match conn.recv() {
+                            Ok((_header, msg)) => {
+                                recv_errors = 0;
+                                stats.received.fetch_add(1, Ordering::Relaxed);
+                                let Some(kind) = parse(msg) else { continue };
+                                if !forward(&tx, Event::now(kind), &stats) {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                // Surface the error in the UI instead of only printing it
+                                let event = Event::now(TelemetryEvent::Transport(
+                                    TransportEvent::Failed(format!("recv error: {e:?}")),
+                                ));
+                                if !forward(&tx, event, &stats) {
+                                    return;
+                                }
+                                recv_errors += 1;
+                                if recv_errors >= MAX_RECV_ERRORS_BEFORE_RECONNECT {
+                                    // Tear the connection down and go through the
+                                    // connect loop again (emits Reconnecting next)
+                                    break;
+                                }
+                                thread::sleep(backoff_delay(recv_errors));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -160,11 +262,14 @@ struct Telemetry {
 }
 
 struct GcsApp {
-    rx: mpsc::Receiver<TelemetryEvent>,
+    rx: mpsc::Receiver<Event>,
     stats: Arc<Stats>,
     telemetry: Telemetry,
+    // Arrival time of the last heartbeat, as stamped by the receiver thread
     last_heartbeat: Option<Instant>,
-    connection_error: Option<String>,
+    transport: TransportState,
+    // Latest transport error message, kept for display until the link recovers
+    transport_error: Option<String>,
     tiles: HttpTiles,
     map_memory: MapMemory,
     started: Instant,
@@ -175,13 +280,14 @@ struct GcsApp {
 }
 
 impl GcsApp {
-    fn new(rx: mpsc::Receiver<TelemetryEvent>, stats: Arc<Stats>, ctx: egui::Context) -> Self {
+    fn new(rx: mpsc::Receiver<Event>, stats: Arc<Stats>, ctx: egui::Context) -> Self {
         Self {
             rx,
             stats,
             telemetry: Telemetry::default(),
             last_heartbeat: None,
-            connection_error: None,
+            transport: TransportState::Connecting,
+            transport_error: None,
             tiles: HttpTiles::new(OpenStreetMap, ctx),
             map_memory: MapMemory::default(),
             started: Instant::now(),
@@ -195,8 +301,10 @@ impl GcsApp {
     // Pull everything that arrived since the last frame
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
-            match event {
-                TelemetryEvent::Heartbeat => self.last_heartbeat = Some(Instant::now()),
+            match event.kind {
+                // Use the receiver's arrival timestamp, not the drain time,
+                // so a backed-up queue cannot fake a LINK LOST
+                TelemetryEvent::Heartbeat => self.last_heartbeat = Some(event.received_at),
                 TelemetryEvent::Attitude {
                     roll_deg,
                     pitch_deg,
@@ -221,7 +329,18 @@ impl GcsApp {
                         push_sample(&mut self.altitude, time, alt_m);
                     }
                 }
-                TelemetryEvent::ConnectionError(msg) => self.connection_error = Some(msg),
+                TelemetryEvent::Transport(transport) => match transport {
+                    TransportEvent::Connecting => self.transport = TransportState::Connecting,
+                    TransportEvent::Up => {
+                        self.transport = TransportState::Up;
+                        self.transport_error = None;
+                    }
+                    TransportEvent::Reconnecting => self.transport = TransportState::Reconnecting,
+                    TransportEvent::Failed(msg) => {
+                        self.transport = TransportState::Failed;
+                        self.transport_error = Some(msg);
+                    }
+                },
             }
         }
     }
@@ -248,15 +367,21 @@ impl eframe::App for GcsApp {
             .show(ui, |ui| {
                 ui.heading("Mini GCS");
 
-                match link_state(self.last_heartbeat, Instant::now()) {
+                match link_state(self.last_heartbeat, &self.transport, Instant::now()) {
                     LinkState::Waiting => {
                         ui.colored_label(egui::Color32::GRAY, "Waiting for vehicle...")
                     }
                     LinkState::Connected => ui.colored_label(egui::Color32::GREEN, "Connected"),
                     LinkState::Lost => ui.colored_label(egui::Color32::RED, "LINK LOST"),
+                    LinkState::Reconnecting => {
+                        ui.colored_label(egui::Color32::YELLOW, "Reconnecting...")
+                    }
+                    LinkState::ConnectionError => {
+                        ui.colored_label(egui::Color32::RED, "CONNECTION ERROR")
+                    }
                 };
-                if let Some(err) = &self.connection_error {
-                    ui.colored_label(egui::Color32::RED, format!("Connection failed: {err}"));
+                if let Some(err) = &self.transport_error {
+                    ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
                 }
                 ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
                 ui.label(format!(
@@ -354,15 +479,63 @@ mod tests {
     #[test]
     fn link_state_follows_heartbeat_age() {
         let start = Instant::now();
-        assert_eq!(link_state(None, start), LinkState::Waiting);
+        let up = TransportState::Up;
+        assert_eq!(link_state(None, &up, start), LinkState::Waiting);
         assert_eq!(
-            link_state(Some(start), start + LINK_TIMEOUT),
+            link_state(Some(start), &up, start + LINK_TIMEOUT),
             LinkState::Connected
         );
         assert_eq!(
-            link_state(Some(start), start + Duration::from_secs(3)),
+            link_state(Some(start), &up, start + Duration::from_secs(3)),
             LinkState::Lost
         );
+    }
+
+    #[test]
+    fn transport_state_overrides_heartbeat() {
+        let now = Instant::now();
+        let fresh = Some(now);
+        assert_eq!(
+            link_state(fresh, &TransportState::Failed, now),
+            LinkState::ConnectionError
+        );
+        assert_eq!(
+            link_state(fresh, &TransportState::Reconnecting, now),
+            LinkState::Reconnecting
+        );
+        assert_eq!(
+            link_state(fresh, &TransportState::Connecting, now),
+            LinkState::Waiting
+        );
+        // Socket up but no heartbeat yet is not a connection
+        assert_eq!(
+            link_state(None, &TransportState::Up, now),
+            LinkState::Waiting
+        );
+    }
+
+    #[test]
+    fn heartbeat_age_uses_arrival_timestamp() {
+        // An event stamped 3 s ago must read as Lost even when it is drained now
+        let arrival = Instant::now() - Duration::from_secs(3);
+        assert_eq!(
+            link_state(Some(arrival), &TransportState::Up, Instant::now()),
+            LinkState::Lost
+        );
+        let fresh_arrival = Instant::now();
+        assert_eq!(
+            link_state(Some(fresh_arrival), &TransportState::Up, Instant::now()),
+            LinkState::Connected
+        );
+    }
+
+    #[test]
+    fn backoff_delay_grows_and_stays_bounded() {
+        assert_eq!(backoff_delay(0), Duration::from_millis(250));
+        assert_eq!(backoff_delay(1), Duration::from_millis(500));
+        assert_eq!(backoff_delay(2), Duration::from_millis(1000));
+        assert!(backoff_delay(10) <= Duration::from_secs(4));
+        assert!(backoff_delay(10) > backoff_delay(0));
     }
 
     #[test]
@@ -406,9 +579,9 @@ mod tests {
     fn full_channel_drops_instead_of_blocking() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let stats = Stats::default();
-        assert!(forward(&tx, TelemetryEvent::Heartbeat, &stats));
+        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
         // The channel holds one event and nobody reads it, so this one must be dropped
-        assert!(forward(&tx, TelemetryEvent::Heartbeat, &stats));
+        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
     }
 
@@ -416,6 +589,10 @@ mod tests {
     fn closed_channel_stops_the_receiver() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        assert!(!forward(&tx, TelemetryEvent::Heartbeat, &Stats::default()));
+        assert!(!forward(
+            &tx,
+            Event::now(TelemetryEvent::Heartbeat),
+            &Stats::default()
+        ));
     }
 }
