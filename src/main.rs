@@ -1,3 +1,4 @@
+use eframe::egui;
 use mavlink::dialects::common::MavMessage;
 use mavlink::MavConnection;
 use std::sync::mpsc;
@@ -41,10 +42,21 @@ fn spawn_receiver(tx: mpsc::Sender<TelemetryEvent>) {
     });
 }
 
-fn main() {
-    let (tx, rx) = mpsc::channel();
-    spawn_receiver(tx);
-    for event in rx {
-        println!("{event:?}");
+struct GcsApp;
+
+impl eframe::App for GcsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.heading("Mini GCS");
     }
+}
+
+fn main() -> eframe::Result<()> {
+    let (tx, _rx) = mpsc::channel();
+    spawn_receiver(tx);
+
+    eframe::run_native(
+        "Mini GCS",
+        eframe::NativeOptions::default(),
+        Box::new(|_cc| Ok(Box::new(GcsApp))),
+    )
 }
