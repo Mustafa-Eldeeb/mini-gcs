@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use walkers::{HttpTiles, Map, MapMemory, lon_lat, sources::OpenStreetMap};
 
 const LINK_TIMEOUT: Duration = Duration::from_secs(2);
+// Attitude / position older than this is shown as stale (streams run at ~50 Hz)
+const TELEMETRY_STALE: Duration = Duration::from_secs(3);
 const HISTORY_SECS: f64 = 60.0;
 // How many events may wait between the receiver thread and the UI before we start dropping
 const CHANNEL_CAPACITY: usize = 256;
@@ -103,9 +105,40 @@ struct Stats {
     received: AtomicU64,
     // Events dropped because the channel to the UI was full
     dropped: AtomicU64,
+    // Per-kind drops so a flood of one message type is visible on its own
+    dropped_heartbeat: AtomicU64,
+    dropped_attitude: AtomicU64,
+    dropped_position: AtomicU64,
+    dropped_other: AtomicU64,
 }
 
-fn parse(msg: MavMessage) -> Option<TelemetryEvent> {
+impl Stats {
+    fn count_drop(&self, kind: &TelemetryEvent) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            TelemetryEvent::Heartbeat => {
+                self.dropped_heartbeat.fetch_add(1, Ordering::Relaxed);
+            }
+            TelemetryEvent::Attitude { .. } => {
+                self.dropped_attitude.fetch_add(1, Ordering::Relaxed);
+            }
+            TelemetryEvent::Position { .. } => {
+                self.dropped_position.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.dropped_other.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+// Converts one MAVLink message into a telemetry event. `sysid` is the
+// sender's system id from the frame header; our own GCS id is rejected so a
+// looped-back or forwarded copy of our heartbeat cannot fake a vehicle.
+fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
+    if sysid == GCS_SYSTEM_ID as u32 {
+        return None;
+    }
     match msg {
         MavMessage::HEARTBEAT(_) => Some(TelemetryEvent::Heartbeat),
         MavMessage::ATTITUDE(a) => Some(TelemetryEvent::Attitude {
@@ -160,12 +193,12 @@ fn backoff_delay(attempt: u32) -> Duration {
 const MAX_RECV_ERRORS_BEFORE_RECONNECT: u32 = 5;
 
 // Sends without ever blocking: if the UI is behind and the channel is full, the event is
-// dropped and counted. Returns false when the UI side is gone and the thread should stop.
+// dropped and counted per kind. Returns false when the UI side is gone and the thread should stop.
 fn forward(tx: &mpsc::SyncSender<Event>, event: Event, stats: &Stats) -> bool {
     match tx.try_send(event) {
         Ok(()) => true,
-        Err(mpsc::TrySendError::Full(_)) => {
-            stats.dropped.fetch_add(1, Ordering::Relaxed);
+        Err(mpsc::TrySendError::Full(event)) => {
+            stats.count_drop(&event.kind);
             true
         }
         Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -313,10 +346,12 @@ fn spawn_receiver(
                     let mut recv_errors: u32 = 0;
                     loop {
                         match conn.recv() {
-                            Ok((_header, msg)) => {
+                            Ok((header, msg)) => {
                                 recv_errors = 0;
                                 stats.received.fetch_add(1, Ordering::Relaxed);
-                                let Some(kind) = parse(msg) else { continue };
+                                let Some(kind) = parse(header.system_id, msg) else {
+                                    continue;
+                                };
                                 if !forward(&tx, Event::now(kind), &stats) {
                                     return;
                                 }
@@ -373,6 +408,17 @@ struct Telemetry {
     alt_m: f64,
     // True once at least one valid GPS position fix has been received
     has_fix: bool,
+    // Arrival times used to flag stale attitude / position in the UI
+    last_attitude: Option<Instant>,
+    last_position: Option<Instant>,
+}
+
+// Age label for a telemetry field: empty when fresh or never seen
+fn stale_marker(last: Option<Instant>, now: Instant) -> &'static str {
+    match last {
+        Some(t) if now.duration_since(t) > TELEMETRY_STALE => " (stale)",
+        _ => "",
+    }
 }
 
 struct GcsApp {
@@ -430,12 +476,14 @@ impl GcsApp {
                     self.telemetry.roll_deg = roll_deg;
                     self.telemetry.pitch_deg = pitch_deg;
                     self.telemetry.yaw_deg = yaw_deg;
+                    self.telemetry.last_attitude = Some(event.received_at);
                 }
                 TelemetryEvent::Position { lat, lon, alt_m } => {
                     if valid_gps(lat, lon) {
                         self.telemetry.lat = lat;
                         self.telemetry.lon = lon;
                         self.telemetry.alt_m = alt_m;
+                        self.telemetry.last_position = Some(event.received_at);
                         // Follow the vehicle exactly once, on the first valid fix, so the
                         // user can pan freely afterwards until they press Recenter.
                         if !self.telemetry.has_fix {
@@ -463,14 +511,16 @@ impl GcsApp {
         }
     }
 
-    // Recompute messages per second about once a second
+    // Recompute messages per second about once a second. The check instant
+    // advances by the measured elapsed time (not Instant::now) so the 1 s
+    // cadence does not drift when the UI frame rate jitters.
     fn update_rate(&mut self) {
         let elapsed = self.rate_checked.elapsed();
         if elapsed >= Duration::from_secs(1) {
             let total = self.stats.received.load(Ordering::Relaxed);
             self.msg_per_sec = (total - self.rate_last_total) as f64 / elapsed.as_secs_f64();
             self.rate_last_total = total;
-            self.rate_checked = Instant::now();
+            self.rate_checked += elapsed;
         }
     }
 }
@@ -506,26 +556,36 @@ impl eframe::App for GcsApp {
                 }
                 ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
                 ui.label(format!(
-                    "Dropped: {}",
-                    self.stats.dropped.load(Ordering::Relaxed)
+                    "Dropped: {} (hb {} / att {} / pos {})",
+                    self.stats.dropped.load(Ordering::Relaxed),
+                    self.stats.dropped_heartbeat.load(Ordering::Relaxed),
+                    self.stats.dropped_attitude.load(Ordering::Relaxed),
+                    self.stats.dropped_position.load(Ordering::Relaxed),
                 ));
 
                 ui.separator();
+                let now = Instant::now();
+                let att_mark = stale_marker(self.telemetry.last_attitude, now);
+                let pos_mark = stale_marker(self.telemetry.last_position, now);
                 let t = &self.telemetry;
-                ui.label(format!("Roll:  {:.1}°", t.roll_deg));
-                ui.label(format!("Pitch: {:.1}°", t.pitch_deg));
-                ui.label(format!("Yaw:   {:.1}°", t.yaw_deg));
+                ui.label(format!("Roll:  {:.1}°{att_mark}", t.roll_deg));
+                ui.label(format!("Pitch: {:.1}°{att_mark}", t.pitch_deg));
+                ui.label(format!("Yaw:   {:.1}°{att_mark}", t.yaw_deg));
                 ui.separator();
-                ui.label(format!("Lat: {:.6}", t.lat));
-                ui.label(format!("Lon: {:.6}", t.lon));
-                ui.label(format!("Alt (AMSL): {:.1} m", t.alt_m));
+                ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
+                ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
+                ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
 
                 ui.separator();
                 ui.label("Altitude AMSL (m), last 60 s");
                 let points: Vec<[f64; 2]> = self.altitude.iter().copied().collect();
-                Plot::new("altitude").height(180.0).show(ui, |plot| {
-                    plot.line(Line::new("altitude", PlotPoints::from(points)));
-                });
+                Plot::new("altitude")
+                    .height(180.0)
+                    .x_axis_label("t (s)")
+                    .y_axis_label("alt AMSL (m)")
+                    .show(ui, |plot| {
+                        plot.line(Line::new("altitude", PlotPoints::from(points)));
+                    });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -607,10 +667,97 @@ mod tests {
             roll: std::f32::consts::PI,
             ..Default::default()
         });
-        let Some(TelemetryEvent::Attitude { roll_deg, .. }) = parse(msg) else {
+        let Some(TelemetryEvent::Attitude { roll_deg, .. }) = parse(1, msg) else {
             panic!("expected attitude");
         };
         assert!((roll_deg - 180.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn parse_rejects_our_own_gcs_sysid() {
+        // A looped-back copy of our GCS heartbeat must not count as a vehicle
+        assert_eq!(
+            parse(
+                GCS_SYSTEM_ID as u32,
+                MavMessage::HEARTBEAT(Default::default())
+            ),
+            None
+        );
+        assert!(parse(1, MavMessage::HEARTBEAT(Default::default())).is_some());
+    }
+
+    #[test]
+    fn global_position_int_is_scaled_to_degrees_and_metres() {
+        let msg =
+            MavMessage::GLOBAL_POSITION_INT(mavlink::dialects::common::GLOBAL_POSITION_INT_DATA {
+                lat: 473_977_420, // 47.397742 °
+                lon: 85_455_940,  // 8.545594 °
+                alt: 488_000,     // 488.0 m AMSL
+                ..Default::default()
+            });
+        let Some(TelemetryEvent::Position { lat, lon, alt_m }) = parse(1, msg) else {
+            panic!("expected position");
+        };
+        assert!((lat - 47.397742).abs() < 1e-6);
+        assert!((lon - 8.545594).abs() < 1e-6);
+        assert!((alt_m - 488.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn global_position_int_zero_placeholder_still_parses_but_ui_rejects() {
+        // parse itself only scales; GPS validation is applied later in the UI
+        let msg =
+            MavMessage::GLOBAL_POSITION_INT(mavlink::dialects::common::GLOBAL_POSITION_INT_DATA {
+                lat: 0,
+                lon: 0,
+                alt: 0,
+                ..Default::default()
+            });
+        let Some(TelemetryEvent::Position { lat, lon, .. }) = parse(1, msg) else {
+            panic!("expected position");
+        };
+        assert!(!valid_gps(lat, lon));
+    }
+
+    #[test]
+    fn stale_marker_flags_old_samples_only() {
+        let now = Instant::now();
+        assert_eq!(stale_marker(None, now), "");
+        assert_eq!(stale_marker(Some(now), now), "");
+        assert_eq!(stale_marker(Some(now - TELEMETRY_STALE), now), "");
+        assert_eq!(
+            stale_marker(Some(now - TELEMETRY_STALE - Duration::from_millis(1)), now),
+            " (stale)"
+        );
+    }
+
+    #[test]
+    fn per_kind_drop_counters_track_each_event_type() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let stats = Stats::default();
+        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Attitude {
+                roll_deg: 0.0,
+                pitch_deg: 0.0,
+                yaw_deg: 0.0
+            }),
+            &stats
+        ));
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Position {
+                lat: 1.0,
+                lon: 2.0,
+                alt_m: 3.0
+            }),
+            &stats
+        ));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dropped_attitude.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped_position.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped_heartbeat.load(Ordering::Relaxed), 0);
     }
 
     #[test]
