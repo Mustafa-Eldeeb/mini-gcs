@@ -1,0 +1,368 @@
+use mavlink::dialects::common::MavMessage;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub const LINK_TIMEOUT: Duration = Duration::from_secs(2);
+// Attitude / position older than this is shown as stale (streams run at ~50 Hz)
+pub const TELEMETRY_STALE: Duration = Duration::from_secs(3);
+pub const HISTORY_SECS: f64 = 60.0;
+// GCS system id used when parsing (loop-back of our own frames is rejected)
+pub const GCS_SYSTEM_ID: u8 = 255;
+
+// Adds a [time, value] sample and drops samples older than the history window
+pub fn push_sample(history: &mut VecDeque<[f64; 2]>, time: f64, value: f64) {
+    history.push_back([time, value]);
+    while history.front().is_some_and(|p| time - p[0] > HISTORY_SECS) {
+        history.pop_front();
+    }
+}
+
+// A position is usable only when it is finite, inside the WGS84 degree ranges and
+// not the (0, 0) placeholder that autopilots emit before the first GPS fix.
+pub fn valid_gps(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && !(lat == 0.0 && lon == 0.0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TelemetryEvent {
+    Heartbeat,
+    Attitude {
+        roll_deg: f32,
+        pitch_deg: f32,
+        yaw_deg: f32,
+    },
+    Position {
+        lat: f64,
+        lon: f64,
+        alt_m: f64,
+    },
+    // Reports the state of the transport itself (socket / recv errors)
+    Transport(TransportEvent),
+    // A transmit error (Some) or its recovery (None)
+    TxError(Option<String>),
+}
+
+// What the receiver thread knows about the connection underneath the telemetry
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransportEvent {
+    // A connection attempt is in progress
+    Connecting,
+    // The transport is up. This is NOT proof that an autopilot is reachable:
+    // a UDP socket binds successfully even with nothing on the network.
+    Up,
+    // Backing off before the next connection attempt
+    Reconnecting,
+    // A connect or recv error; the receiver keeps retrying after reporting it
+    Failed(String),
+}
+
+// Transport state as remembered by the UI
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransportState {
+    Connecting,
+    Up,
+    Reconnecting,
+    Failed,
+}
+
+// An event together with the time the receiver thread saw it, so the UI can
+// compute ages from real arrival times instead of when the queue was drained.
+pub struct Event {
+    pub received_at: Instant,
+    pub kind: TelemetryEvent,
+}
+
+impl Event {
+    pub fn now(kind: TelemetryEvent) -> Self {
+        Self {
+            received_at: Instant::now(),
+            kind,
+        }
+    }
+}
+
+// Counters shared between the receiver thread and the UI
+#[derive(Default)]
+pub struct Stats {
+    // Every MAVLink message that arrived, including the ones we do not use
+    pub received: AtomicU64,
+    // Events dropped because the channel to the UI was full
+    pub dropped: AtomicU64,
+    // Per-kind drops so a flood of one message type is visible on its own
+    pub dropped_heartbeat: AtomicU64,
+    pub dropped_attitude: AtomicU64,
+    pub dropped_position: AtomicU64,
+    pub dropped_other: AtomicU64,
+}
+
+impl Stats {
+    pub fn count_drop(&self, kind: &TelemetryEvent) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            TelemetryEvent::Heartbeat => {
+                self.dropped_heartbeat.fetch_add(1, Ordering::Relaxed);
+            }
+            TelemetryEvent::Attitude { .. } => {
+                self.dropped_attitude.fetch_add(1, Ordering::Relaxed);
+            }
+            TelemetryEvent::Position { .. } => {
+                self.dropped_position.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.dropped_other.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+// Converts one MAVLink message into a telemetry event. `sysid` is the
+// sender's system id from the frame header; our own GCS id is rejected so a
+// looped-back or forwarded copy of our heartbeat cannot fake a vehicle.
+pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
+    if sysid == GCS_SYSTEM_ID as u32 {
+        return None;
+    }
+    match msg {
+        MavMessage::HEARTBEAT(_) => Some(TelemetryEvent::Heartbeat),
+        MavMessage::ATTITUDE(a) => Some(TelemetryEvent::Attitude {
+            roll_deg: a.roll.to_degrees(),
+            pitch_deg: a.pitch.to_degrees(),
+            yaw_deg: a.yaw.to_degrees(),
+        }),
+        MavMessage::GLOBAL_POSITION_INT(p) => Some(TelemetryEvent::Position {
+            lat: p.lat as f64 / 1e7,
+            lon: p.lon as f64 / 1e7,
+            alt_m: p.alt as f64 / 1000.0,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LinkState {
+    Waiting,
+    Connected,
+    Lost,
+    Reconnecting,
+    ConnectionError,
+}
+
+// Combines heartbeat freshness with the transport state. A failed or
+// reconnecting transport outranks any previously seen heartbeat.
+pub fn link_state(
+    last_heartbeat: Option<Instant>,
+    transport: &TransportState,
+    now: Instant,
+) -> LinkState {
+    match transport {
+        TransportState::Failed => LinkState::ConnectionError,
+        TransportState::Reconnecting => LinkState::Reconnecting,
+        TransportState::Connecting => LinkState::Waiting,
+        TransportState::Up => match last_heartbeat {
+            None => LinkState::Waiting,
+            Some(t) if now.duration_since(t) <= LINK_TIMEOUT => LinkState::Connected,
+            Some(_) => LinkState::Lost,
+        },
+    }
+}
+
+// Bounded exponential backoff: 250 ms, 500 ms, 1 s, 2 s, then capped at 4 s
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    Duration::from_millis(250_u64 << shift)
+}
+
+#[derive(Default)]
+pub struct Telemetry {
+    pub roll_deg: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: f64,
+    // True once at least one valid GPS position fix has been received
+    pub has_fix: bool,
+    // Arrival times used to flag stale attitude / position in the UI
+    pub last_attitude: Option<Instant>,
+    pub last_position: Option<Instant>,
+}
+
+// Age label for a telemetry field: empty when fresh or never seen
+pub fn stale_marker(last: Option<Instant>, now: Instant) -> &'static str {
+    match last {
+        Some(t) if now.duration_since(t) > TELEMETRY_STALE => " (stale)",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mavlink::dialects::common::ATTITUDE_DATA;
+
+    #[test]
+    fn attitude_is_converted_to_degrees() {
+        let msg = MavMessage::ATTITUDE(ATTITUDE_DATA {
+            roll: std::f32::consts::PI,
+            ..Default::default()
+        });
+        let Some(TelemetryEvent::Attitude { roll_deg, .. }) = parse(1, msg) else {
+            panic!("expected attitude");
+        };
+        assert!((roll_deg - 180.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn parse_rejects_our_own_gcs_sysid() {
+        // A looped-back copy of our GCS heartbeat must not count as a vehicle
+        assert_eq!(
+            parse(
+                GCS_SYSTEM_ID as u32,
+                MavMessage::HEARTBEAT(Default::default())
+            ),
+            None
+        );
+        assert!(parse(1, MavMessage::HEARTBEAT(Default::default())).is_some());
+    }
+
+    #[test]
+    fn global_position_int_is_scaled_to_degrees_and_metres() {
+        let msg =
+            MavMessage::GLOBAL_POSITION_INT(mavlink::dialects::common::GLOBAL_POSITION_INT_DATA {
+                lat: 473_977_420, // 47.397742 °
+                lon: 85_455_940,  // 8.545594 °
+                alt: 488_000,     // 488.0 m AMSL
+                ..Default::default()
+            });
+        let Some(TelemetryEvent::Position { lat, lon, alt_m }) = parse(1, msg) else {
+            panic!("expected position");
+        };
+        assert!((lat - 47.397742).abs() < 1e-6);
+        assert!((lon - 8.545594).abs() < 1e-6);
+        assert!((alt_m - 488.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn global_position_int_zero_placeholder_still_parses_but_ui_rejects() {
+        // parse itself only scales; GPS validation is applied later in the UI
+        let msg =
+            MavMessage::GLOBAL_POSITION_INT(mavlink::dialects::common::GLOBAL_POSITION_INT_DATA {
+                lat: 0,
+                lon: 0,
+                alt: 0,
+                ..Default::default()
+            });
+        let Some(TelemetryEvent::Position { lat, lon, .. }) = parse(1, msg) else {
+            panic!("expected position");
+        };
+        assert!(!valid_gps(lat, lon));
+    }
+
+    #[test]
+    fn stale_marker_flags_old_samples_only() {
+        let now = Instant::now();
+        assert_eq!(stale_marker(None, now), "");
+        assert_eq!(stale_marker(Some(now), now), "");
+        assert_eq!(stale_marker(Some(now - TELEMETRY_STALE), now), "");
+        assert_eq!(
+            stale_marker(Some(now - TELEMETRY_STALE - Duration::from_millis(1)), now),
+            " (stale)"
+        );
+    }
+
+    #[test]
+    fn link_state_follows_heartbeat_age() {
+        let start = Instant::now();
+        let up = TransportState::Up;
+        assert_eq!(link_state(None, &up, start), LinkState::Waiting);
+        assert_eq!(
+            link_state(Some(start), &up, start + LINK_TIMEOUT),
+            LinkState::Connected
+        );
+        assert_eq!(
+            link_state(Some(start), &up, start + Duration::from_secs(3)),
+            LinkState::Lost
+        );
+    }
+
+    #[test]
+    fn transport_state_overrides_heartbeat() {
+        let now = Instant::now();
+        let fresh = Some(now);
+        assert_eq!(
+            link_state(fresh, &TransportState::Failed, now),
+            LinkState::ConnectionError
+        );
+        assert_eq!(
+            link_state(fresh, &TransportState::Reconnecting, now),
+            LinkState::Reconnecting
+        );
+        assert_eq!(
+            link_state(fresh, &TransportState::Connecting, now),
+            LinkState::Waiting
+        );
+        // Socket up but no heartbeat yet is not a connection
+        assert_eq!(
+            link_state(None, &TransportState::Up, now),
+            LinkState::Waiting
+        );
+    }
+
+    #[test]
+    fn heartbeat_age_uses_arrival_timestamp() {
+        // An event stamped 3 s ago must read as Lost even when it is drained now
+        let arrival = Instant::now() - Duration::from_secs(3);
+        assert_eq!(
+            link_state(Some(arrival), &TransportState::Up, Instant::now()),
+            LinkState::Lost
+        );
+        let fresh_arrival = Instant::now();
+        assert_eq!(
+            link_state(Some(fresh_arrival), &TransportState::Up, Instant::now()),
+            LinkState::Connected
+        );
+    }
+
+    #[test]
+    fn backoff_delay_grows_and_stays_bounded() {
+        assert_eq!(backoff_delay(0), Duration::from_millis(250));
+        assert_eq!(backoff_delay(1), Duration::from_millis(500));
+        assert_eq!(backoff_delay(2), Duration::from_millis(1000));
+        assert!(backoff_delay(10) <= Duration::from_secs(4));
+        assert!(backoff_delay(10) > backoff_delay(0));
+    }
+
+    #[test]
+    fn old_samples_are_dropped() {
+        let mut history = VecDeque::new();
+        push_sample(&mut history, 0.0, 1.0);
+        push_sample(&mut history, 30.0, 2.0);
+        push_sample(&mut history, 61.0, 3.0);
+        assert_eq!(history, [[30.0, 2.0], [61.0, 3.0]]);
+    }
+
+    #[test]
+    fn gps_validation_accepts_real_coordinates() {
+        assert!(valid_gps(47.397742, 8.545594));
+        assert!(valid_gps(-33.8688, -151.2093));
+        assert!(valid_gps(0.0, 12.5));
+        assert!(valid_gps(12.5, 0.0));
+    }
+
+    #[test]
+    fn gps_validation_rejects_placeholder_and_out_of_range() {
+        // (0, 0) is the pre-fix placeholder and must not centre the map
+        assert!(!valid_gps(0.0, 0.0));
+        assert!(!valid_gps(91.0, 0.0));
+        assert!(!valid_gps(-91.0, 0.0));
+        assert!(!valid_gps(0.0, 181.0));
+        assert!(!valid_gps(0.0, -181.0));
+        assert!(!valid_gps(f64::NAN, 0.0));
+        assert!(!valid_gps(45.0, f64::INFINITY));
+    }
+}
