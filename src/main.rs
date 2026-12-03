@@ -568,15 +568,24 @@ impl eframe::App for GcsApp {
     }
 }
 
+// MAVLink endpoint from the first CLI argument, or the usual listen-any address
+fn endpoint_from_args(args: impl IntoIterator<Item = String>) -> String {
+    args.into_iter()
+        .nth(1)
+        .filter(|a| !a.is_empty() && !a.starts_with('-'))
+        .unwrap_or_else(|| "udpin:0.0.0.0:14550".to_string())
+}
+
 fn main() -> eframe::Result<()> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let stats = Arc::new(Stats::default());
     let shared = Arc::new(SharedConn::default());
+    let endpoint = endpoint_from_args(std::env::args());
     spawn_receiver(
         tx.clone(),
         Arc::clone(&stats),
         Arc::clone(&shared),
-        "udpin:0.0.0.0:14550".to_string(),
+        endpoint,
     );
     spawn_sender(shared, tx, Arc::clone(&stats));
 
@@ -724,6 +733,24 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn endpoint_defaults_and_cli_override() {
+        assert_eq!(endpoint_from_args(["gcs".into()]), "udpin:0.0.0.0:14550");
+        assert_eq!(
+            endpoint_from_args(["gcs".into(), "udpout:127.0.0.1:18570".into()]),
+            "udpout:127.0.0.1:18570"
+        );
+        // Flag-like tokens are not endpoints
+        assert_eq!(
+            endpoint_from_args(["gcs".into(), "--help".into()]),
+            "udpin:0.0.0.0:14550"
+        );
+        assert_eq!(
+            endpoint_from_args(["gcs".into(), "".into()]),
+            "udpin:0.0.0.0:14550"
+        );
+    }
+
     // End-to-end loopback: a fake vehicle (as a stand-in for PX4 SITL) must
     // receive our GCS heartbeat, and its heartbeat must reach the UI channel.
     #[test]
@@ -817,6 +844,200 @@ mod tests {
         assert!(
             saw_vehicle_heartbeat,
             "GCS never received the vehicle heartbeat"
+        );
+    }
+
+    // --- PX4 SITL integration (ignored; needs docker container `px4-sitl`) ---
+    //
+    // Run with:
+    //   docker run -d --network host --name px4-sitl px4io/px4-sitl:latest
+    //   cargo test px4_sitl -- --ignored --nocapture
+    //
+    // PX4's GCS mavlink link binds UDP 18570 with no fixed peer: it streams to
+    // whoever last sent it valid frames. `vehicle_status.gcs_connection_lost`
+    // goes false once it accepts our GCS heartbeats; `telemetry_status` rx
+    // counters on instance 0 track received frames on that link.
+
+    fn docker(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI must be available")
+    }
+
+    fn container_running(name: &str) -> bool {
+        let out = docker(&[
+            "ps",
+            "--filter",
+            &format!("name={name}"),
+            "--format",
+            "{{.Names}}",
+        ]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == name)
+    }
+
+    fn px4_gcs_link_healthy() -> bool {
+        // gcs_connection_lost on vehicle_status flips false when PX4 accepts our heartbeat
+        let out = docker(&[
+            "exec",
+            "px4-sitl",
+            "sh",
+            "-c",
+            "timeout 2 /opt/px4/bin/px4-listener vehicle_status 2>/dev/null",
+        ]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains("gcs_connection_lost: False")
+    }
+
+    fn px4_gcs_rx_count() -> u64 {
+        // Instance 0 is the first mavlink start = GCS link on 18570
+        let out = docker(&[
+            "exec",
+            "px4-sitl",
+            "sh",
+            "-c",
+            "timeout 2 /opt/px4/bin/px4-listener telemetry_status 2>/dev/null",
+        ]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let inst0 = text.split("Instance 1:").next().unwrap_or("");
+        inst0
+            .lines()
+            .find(|l| l.contains("rx_message_count:"))
+            .and_then(|l| l.split(':').nth(1))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn wait_for_event(
+        rx: &mpsc::Receiver<Event>,
+        timeout: Duration,
+        pred: impl Fn(&TelemetryEvent) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) if pred(&ev.kind) => return true,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        false
+    }
+
+    fn wait_for_healthy_link(rx: &mpsc::Receiver<Event>, timeout: Duration) -> bool {
+        // Drain events while polling PX4's own view of the GCS link
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            while rx.try_recv().is_ok() {}
+            if px4_gcs_link_healthy() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "requires running docker container px4-sitl (--network host)"]
+    fn px4_sitl_round_trip_and_recovery() {
+        assert!(
+            container_running("px4-sitl"),
+            "start PX4 first: docker run -d --network host --name px4-sitl px4io/px4-sitl:latest"
+        );
+
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        let rx_before = px4_gcs_rx_count();
+
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            "udpout:127.0.0.1:18570".to_string(),
+        );
+        spawn_sender(shared, tx, Arc::clone(&stats));
+
+        // 1) PX4 heartbeats must reach the GCS event channel
+        assert!(
+            wait_for_event(&rx, Duration::from_secs(15), |e| {
+                matches!(e, TelemetryEvent::Heartbeat)
+            }),
+            "no heartbeat from PX4 SITL"
+        );
+
+        // 2) PX4 must receive our GCS heartbeats (rx counter delta + flag)
+        assert!(
+            wait_for_healthy_link(&rx, Duration::from_secs(15)),
+            "PX4 never marked the GCS link healthy (gcs_connection_lost stayed true)"
+        );
+        let rx_after = px4_gcs_rx_count();
+        assert!(
+            rx_after > rx_before,
+            "PX4 GCS link rx_message_count did not increase ({rx_before} -> {rx_after})"
+        );
+
+        // 3) Vehicle position/attitude streams (configured at 50 Hz on this link)
+        assert!(
+            wait_for_event(&rx, Duration::from_secs(10), |e| {
+                matches!(e, TelemetryEvent::Position { .. })
+            }),
+            "no GLOBAL_POSITION_INT from PX4"
+        );
+
+        // 4) Stop PX4: link must leave Connected (Lost via heartbeat age, or
+        //    transport failure if the connected UDP socket errors)
+        let stop = docker(&["stop", "px4-sitl"]);
+        assert!(stop.status.success(), "docker stop failed: {stop:?}");
+
+        let mut saw_not_connected = false;
+        let mut last_hb: Option<Instant> = None;
+        let mut transport = TransportState::Up;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                match ev.kind {
+                    TelemetryEvent::Heartbeat => last_hb = Some(ev.received_at),
+                    TelemetryEvent::Transport(TransportEvent::Connecting) => {
+                        transport = TransportState::Connecting
+                    }
+                    TelemetryEvent::Transport(TransportEvent::Up) => transport = TransportState::Up,
+                    TelemetryEvent::Transport(TransportEvent::Reconnecting) => {
+                        transport = TransportState::Reconnecting
+                    }
+                    TelemetryEvent::Transport(TransportEvent::Failed(_)) => {
+                        transport = TransportState::Failed
+                    }
+                    _ => {}
+                }
+            }
+            if link_state(last_hb, &transport, Instant::now()) != LinkState::Connected {
+                saw_not_connected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            saw_not_connected,
+            "link stayed Connected after PX4 was stopped"
+        );
+
+        // 5) Start PX4 again: heartbeats and a healthy GCS link must return
+        let start = docker(&["start", "px4-sitl"]);
+        assert!(start.status.success(), "docker start failed: {start:?}");
+
+        assert!(
+            wait_for_event(&rx, Duration::from_secs(30), |e| {
+                matches!(e, TelemetryEvent::Heartbeat)
+            }),
+            "no heartbeat after PX4 restart"
+        );
+        assert!(
+            wait_for_healthy_link(&rx, Duration::from_secs(20)),
+            "PX4 did not accept our GCS heartbeats after restart"
         );
     }
 }
