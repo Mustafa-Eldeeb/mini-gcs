@@ -1,28 +1,50 @@
 use mavlink::dialects::common::MavMessage;
 use mavlink::MavConnection;
+use std::sync::mpsc;
+use std::thread;
+
+#[derive(Debug, Clone)]
+enum TelemetryEvent {
+    Heartbeat,
+    Attitude { roll_deg: f32, pitch_deg: f32, yaw_deg: f32 },
+    Position { lat: f64, lon: f64, alt_m: f64 },
+}
+
+fn spawn_receiver(tx: mpsc::Sender<TelemetryEvent>) {
+    thread::spawn(move || {
+        let conn = mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550")
+            .expect("connection failed");
+        loop {
+            match conn.recv() {
+                Ok((_header, msg)) => {
+                    let event = match msg {
+                        MavMessage::HEARTBEAT(_) => TelemetryEvent::Heartbeat,
+                        MavMessage::ATTITUDE(a) => TelemetryEvent::Attitude {
+                            roll_deg: a.roll.to_degrees(),
+                            pitch_deg: a.pitch.to_degrees(),
+                            yaw_deg: a.yaw.to_degrees(),
+                        },
+                        MavMessage::GLOBAL_POSITION_INT(p) => TelemetryEvent::Position {
+                            lat: p.lat as f64 / 1e7,
+                            lon: p.lon as f64 / 1e7,
+                            alt_m: p.alt as f64 / 1000.0,
+                        },
+                        _ => continue,
+                    };
+                    if tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => eprintln!("recv error: {e:?}"),
+            }
+        }
+    });
+}
 
 fn main() {
-    let conn = mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550")
-        .expect("connection failed");
-    loop {
-    match conn.recv() {
-        Ok((_header, msg)) => match msg {
-            MavMessage::HEARTBEAT(hb) => println!("HEARTBEAT: {hb:?}"),
-            MavMessage::ATTITUDE(a) => println!(
-                "ATTITUDE: roll={:.1}° pitch={:.1}° yaw={:.1}°",
-                a.roll.to_degrees(),
-                a.pitch.to_degrees(),
-                a.yaw.to_degrees()
-            ),
-            MavMessage::GLOBAL_POSITION_INT(p) => println!(
-                "POSITION: lat={:.6} lon={:.6} alt={:.1}m",
-                p.lat as f64 / 1e7,
-                p.lon as f64 / 1e7,
-                p.alt as f64 / 1000.0
-            ),
-            _ => {}
-        },
-        Err(e) => eprintln!("recv error: {e:?}"),
+    let (tx, rx) = mpsc::channel();
+    spawn_receiver(tx);
+    for event in rx {
+        println!("{event:?}");
     }
-}
 }
