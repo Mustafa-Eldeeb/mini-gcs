@@ -22,6 +22,16 @@ fn push_sample(history: &mut VecDeque<[f64; 2]>, time: f64, value: f64) {
     }
 }
 
+// A position is usable only when it is finite, inside the WGS84 degree ranges and
+// not the (0, 0) placeholder that autopilots emit before the first GPS fix.
+fn valid_gps(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && !(lat == 0.0 && lon == 0.0)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TelemetryEvent {
     Heartbeat,
@@ -145,6 +155,8 @@ struct Telemetry {
     lat: f64,
     lon: f64,
     alt_m: f64,
+    // True once at least one valid GPS position fix has been received
+    has_fix: bool,
 }
 
 struct GcsApp {
@@ -195,11 +207,19 @@ impl GcsApp {
                     self.telemetry.yaw_deg = yaw_deg;
                 }
                 TelemetryEvent::Position { lat, lon, alt_m } => {
-                    self.telemetry.lat = lat;
-                    self.telemetry.lon = lon;
-                    self.telemetry.alt_m = alt_m;
-                    let time = self.started.elapsed().as_secs_f64();
-                    push_sample(&mut self.altitude, time, alt_m);
+                    if valid_gps(lat, lon) {
+                        self.telemetry.lat = lat;
+                        self.telemetry.lon = lon;
+                        self.telemetry.alt_m = alt_m;
+                        // Follow the vehicle exactly once, on the first valid fix, so the
+                        // user can pan freely afterwards until they press Recenter.
+                        if !self.telemetry.has_fix {
+                            self.telemetry.has_fix = true;
+                            self.map_memory.follow_my_position();
+                        }
+                        let time = self.started.elapsed().as_secs_f64();
+                        push_sample(&mut self.altitude, time, alt_m);
+                    }
                 }
                 TelemetryEvent::ConnectionError(msg) => self.connection_error = Some(msg),
             }
@@ -263,22 +283,38 @@ impl eframe::App for GcsApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.hyperlink_to(
-                "© OpenStreetMap contributors",
-                "https://www.openstreetmap.org/copyright",
-            );
+            if !self.telemetry.has_fix {
+                // No map until a real position arrives: never fall back to (0, 0)
+                ui.centered_and_justified(|ui| {
+                    ui.colored_label(egui::Color32::GRAY, "Waiting for GPS position fix...");
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    "© OpenStreetMap contributors",
+                    "https://www.openstreetmap.org/copyright",
+                );
+                if ui.button("Recenter").clicked() {
+                    self.map_memory.follow_my_position();
+                }
+            });
             let t = &self.telemetry;
             let position = lon_lat(t.lon, t.lat);
-            // Keep the vehicle centred, so its arrow is always at the middle of the map
-            self.map_memory.follow_my_position();
             let map = ui.add(Map::new(
                 Some(&mut self.tiles),
                 &mut self.map_memory,
                 position,
             ));
-            if self.last_heartbeat.is_some() {
-                draw_vehicle(&ui.painter_at(map.rect), map.rect.center(), t.yaw_deg);
-            }
+            // Project the real vehicle coordinates onto the map viewport so the
+            // marker stays at its geographical location even when the map is panned.
+            let projector = walkers::Projector::new(map.rect, &self.map_memory, position);
+            let screen_pos = projector.project(position);
+            draw_vehicle(
+                &ui.painter_at(map.rect),
+                egui::Pos2::new(screen_pos.x, screen_pos.y),
+                t.yaw_deg,
+            );
         });
 
         // About 30 FPS: redraw every 33 ms
@@ -344,6 +380,26 @@ mod tests {
         push_sample(&mut history, 30.0, 2.0);
         push_sample(&mut history, 61.0, 3.0);
         assert_eq!(history, [[30.0, 2.0], [61.0, 3.0]]);
+    }
+
+    #[test]
+    fn gps_validation_accepts_real_coordinates() {
+        assert!(valid_gps(47.397742, 8.545594));
+        assert!(valid_gps(-33.8688, -151.2093));
+        assert!(valid_gps(0.0, 12.5));
+        assert!(valid_gps(12.5, 0.0));
+    }
+
+    #[test]
+    fn gps_validation_rejects_placeholder_and_out_of_range() {
+        // (0, 0) is the pre-fix placeholder and must not centre the map
+        assert!(!valid_gps(0.0, 0.0));
+        assert!(!valid_gps(91.0, 0.0));
+        assert!(!valid_gps(-91.0, 0.0));
+        assert!(!valid_gps(0.0, 181.0));
+        assert!(!valid_gps(0.0, -181.0));
+        assert!(!valid_gps(f64::NAN, 0.0));
+        assert!(!valid_gps(45.0, f64::INFINITY));
     }
 
     #[test]
