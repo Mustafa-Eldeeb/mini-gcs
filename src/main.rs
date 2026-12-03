@@ -3,13 +3,16 @@ use egui_plot::{Line, Plot, PlotPoints};
 use mavlink::MavConnection;
 use mavlink::dialects::common::MavMessage;
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use walkers::{HttpTiles, Map, MapMemory, lon_lat, sources::OpenStreetMap};
 
 const LINK_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY_SECS: f64 = 60.0;
+// How many events may wait between the receiver thread and the UI before we start dropping
+const CHANNEL_CAPACITY: usize = 256;
 
 // Adds a [time, value] sample and drops samples older than the history window
 fn push_sample(history: &mut VecDeque<[f64; 2]>, time: f64, value: f64) {
@@ -32,6 +35,16 @@ enum TelemetryEvent {
         lon: f64,
         alt_m: f64,
     },
+    ConnectionError(String),
+}
+
+// Counters shared between the receiver thread and the UI
+#[derive(Default)]
+struct Stats {
+    // Every MAVLink message that arrived, including the ones we do not use
+    received: AtomicU64,
+    // Events dropped because the channel to the UI was full
+    dropped: AtomicU64,
 }
 
 fn parse(msg: MavMessage) -> Option<TelemetryEvent> {
@@ -66,15 +79,35 @@ fn link_state(last_heartbeat: Option<Instant>, now: Instant) -> LinkState {
     }
 }
 
-fn spawn_receiver(tx: mpsc::Sender<TelemetryEvent>) {
+// Sends without ever blocking: if the UI is behind and the channel is full, the event is
+// dropped and counted. Returns false when the UI side is gone and the thread should stop.
+fn forward(tx: &mpsc::SyncSender<TelemetryEvent>, event: TelemetryEvent, stats: &Stats) -> bool {
+    match tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) => {
+            stats.dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn spawn_receiver(tx: mpsc::SyncSender<TelemetryEvent>, stats: Arc<Stats>) {
     thread::spawn(move || {
-        let conn =
-            mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550").expect("connection failed");
+        let conn = match mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550") {
+            Ok(conn) => conn,
+            Err(e) => {
+                // Tell the UI why there is no data, instead of dying silently in this thread
+                let _ = tx.try_send(TelemetryEvent::ConnectionError(format!("{e:?}")));
+                return;
+            }
+        };
         loop {
             match conn.recv() {
                 Ok((_header, msg)) => {
+                    stats.received.fetch_add(1, Ordering::Relaxed);
                     let Some(event) = parse(msg) else { continue };
-                    if tx.send(event).is_err() {
+                    if !forward(&tx, event, &stats) {
                         break;
                     }
                 }
@@ -116,24 +149,34 @@ struct Telemetry {
 
 struct GcsApp {
     rx: mpsc::Receiver<TelemetryEvent>,
+    stats: Arc<Stats>,
     telemetry: Telemetry,
     last_heartbeat: Option<Instant>,
+    connection_error: Option<String>,
     tiles: HttpTiles,
     map_memory: MapMemory,
     started: Instant,
     altitude: VecDeque<[f64; 2]>,
+    rate_checked: Instant,
+    rate_last_total: u64,
+    msg_per_sec: f64,
 }
 
 impl GcsApp {
-    fn new(rx: mpsc::Receiver<TelemetryEvent>, ctx: egui::Context) -> Self {
+    fn new(rx: mpsc::Receiver<TelemetryEvent>, stats: Arc<Stats>, ctx: egui::Context) -> Self {
         Self {
             rx,
+            stats,
             telemetry: Telemetry::default(),
             last_heartbeat: None,
+            connection_error: None,
             tiles: HttpTiles::new(OpenStreetMap, ctx),
             map_memory: MapMemory::default(),
             started: Instant::now(),
             altitude: VecDeque::new(),
+            rate_checked: Instant::now(),
+            rate_last_total: 0,
+            msg_per_sec: 0.0,
         }
     }
 
@@ -158,7 +201,19 @@ impl GcsApp {
                     let time = self.started.elapsed().as_secs_f64();
                     push_sample(&mut self.altitude, time, alt_m);
                 }
+                TelemetryEvent::ConnectionError(msg) => self.connection_error = Some(msg),
             }
+        }
+    }
+
+    // Recompute messages per second about once a second
+    fn update_rate(&mut self) {
+        let elapsed = self.rate_checked.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let total = self.stats.received.load(Ordering::Relaxed);
+            self.msg_per_sec = (total - self.rate_last_total) as f64 / elapsed.as_secs_f64();
+            self.rate_last_total = total;
+            self.rate_checked = Instant::now();
         }
     }
 }
@@ -166,6 +221,7 @@ impl GcsApp {
 impl eframe::App for GcsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.update_rate();
 
         egui::Panel::left("telemetry")
             .default_size(260.0)
@@ -179,6 +235,14 @@ impl eframe::App for GcsApp {
                     LinkState::Connected => ui.colored_label(egui::Color32::GREEN, "Connected"),
                     LinkState::Lost => ui.colored_label(egui::Color32::RED, "LINK LOST"),
                 };
+                if let Some(err) = &self.connection_error {
+                    ui.colored_label(egui::Color32::RED, format!("Connection failed: {err}"));
+                }
+                ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
+                ui.label(format!(
+                    "Dropped: {}",
+                    self.stats.dropped.load(Ordering::Relaxed)
+                ));
 
                 ui.separator();
                 let t = &self.telemetry;
@@ -223,13 +287,14 @@ impl eframe::App for GcsApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let (tx, rx) = mpsc::channel();
-    spawn_receiver(tx);
+    let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let stats = Arc::new(Stats::default());
+    spawn_receiver(tx, Arc::clone(&stats));
 
     eframe::run_native(
         "Mini GCS",
         eframe::NativeOptions::default(),
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(rx, cc.egui_ctx.clone())))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(rx, stats, cc.egui_ctx.clone())))),
     )
 }
 
@@ -279,5 +344,22 @@ mod tests {
         push_sample(&mut history, 30.0, 2.0);
         push_sample(&mut history, 61.0, 3.0);
         assert_eq!(history, [[30.0, 2.0], [61.0, 3.0]]);
+    }
+
+    #[test]
+    fn full_channel_drops_instead_of_blocking() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let stats = Stats::default();
+        assert!(forward(&tx, TelemetryEvent::Heartbeat, &stats));
+        // The channel holds one event and nobody reads it, so this one must be dropped
+        assert!(forward(&tx, TelemetryEvent::Heartbeat, &stats));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn closed_channel_stops_the_receiver() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        assert!(!forward(&tx, TelemetryEvent::Heartbeat, &Stats::default()));
     }
 }
