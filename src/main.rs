@@ -1,9 +1,10 @@
 use eframe::egui;
-use mavlink::dialects::common::MavMessage;
 use mavlink::MavConnection;
+use mavlink::dialects::common::MavMessage;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use walkers::{HttpTiles, Map, MapMemory, lon_lat, sources::OpenStreetMap};
 
 const LINK_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -56,8 +57,8 @@ fn link_state(last_heartbeat: Option<Instant>, now: Instant) -> LinkState {
 
 fn spawn_receiver(tx: mpsc::Sender<TelemetryEvent>) {
     thread::spawn(move || {
-        let conn = mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550")
-            .expect("connection failed");
+        let conn =
+            mavlink::connect::<MavMessage>("udpin:0.0.0.0:14550").expect("connection failed");
         loop {
             match conn.recv() {
                 Ok((_header, msg)) => {
@@ -75,6 +76,23 @@ fn spawn_receiver(tx: mpsc::Sender<TelemetryEvent>) {
     });
 }
 
+// Screen offset of a point `length` away at a compass heading (0 = north, screen y points down)
+fn heading_offset(heading_deg: f32, length: f32) -> egui::Vec2 {
+    let (sin, cos) = heading_deg.to_radians().sin_cos();
+    egui::vec2(sin * length, -cos * length)
+}
+
+fn draw_vehicle(painter: &egui::Painter, center: egui::Pos2, heading_deg: f32) {
+    let nose = center + heading_offset(heading_deg, 18.0);
+    let left = center + heading_offset(heading_deg - 140.0, 14.0);
+    let right = center + heading_offset(heading_deg + 140.0, 14.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![nose, right, left],
+        egui::Color32::RED,
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    ));
+}
+
 #[derive(Default)]
 struct Telemetry {
     roll_deg: f32,
@@ -89,14 +107,18 @@ struct GcsApp {
     rx: mpsc::Receiver<TelemetryEvent>,
     telemetry: Telemetry,
     last_heartbeat: Option<Instant>,
+    tiles: HttpTiles,
+    map_memory: MapMemory,
 }
 
 impl GcsApp {
-    fn new(rx: mpsc::Receiver<TelemetryEvent>) -> Self {
+    fn new(rx: mpsc::Receiver<TelemetryEvent>, ctx: egui::Context) -> Self {
         Self {
             rx,
             telemetry: Telemetry::default(),
             last_heartbeat: None,
+            tiles: HttpTiles::new(OpenStreetMap, ctx),
+            map_memory: MapMemory::default(),
         }
     }
 
@@ -128,7 +150,7 @@ impl eframe::App for GcsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Mini GCS");
 
             match link_state(self.last_heartbeat, Instant::now()) {
@@ -148,6 +170,23 @@ impl eframe::App for GcsApp {
             ui.label(format!("Lat: {:.6}", t.lat));
             ui.label(format!("Lon: {:.6}", t.lon));
             ui.label(format!("Alt (AMSL): {:.1} m", t.alt_m));
+
+            ui.separator();
+            ui.hyperlink_to(
+                "© OpenStreetMap contributors",
+                "https://www.openstreetmap.org/copyright",
+            );
+            let position = lon_lat(t.lon, t.lat);
+            // Keep the vehicle centred, so its arrow is always at the middle of the map
+            self.map_memory.follow_my_position();
+            let map = ui.add(Map::new(
+                Some(&mut self.tiles),
+                &mut self.map_memory,
+                position,
+            ));
+            if self.last_heartbeat.is_some() {
+                draw_vehicle(&ui.painter_at(map.rect), map.rect.center(), t.yaw_deg);
+            }
         });
 
         // About 30 FPS: redraw every 33 ms
@@ -162,7 +201,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Mini GCS",
         eframe::NativeOptions::default(),
-        Box::new(move |_cc| Ok(Box::new(GcsApp::new(rx)))),
+        Box::new(move |cc| Ok(Box::new(GcsApp::new(rx, cc.egui_ctx.clone())))),
     )
 }
 
@@ -195,5 +234,13 @@ mod tests {
             link_state(Some(start), start + Duration::from_secs(3)),
             LinkState::Lost
         );
+    }
+
+    #[test]
+    fn heading_points_the_right_way_on_screen() {
+        let north = heading_offset(0.0, 10.0);
+        assert!(north.x.abs() < 0.001 && (north.y + 10.0).abs() < 0.001);
+        let east = heading_offset(90.0, 10.0);
+        assert!((east.x - 10.0).abs() < 0.001 && east.y.abs() < 0.001);
     }
 }
