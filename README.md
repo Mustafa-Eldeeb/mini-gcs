@@ -8,16 +8,21 @@ and can replay that log without a vehicle.
 
 > *Screenshot placeholder — drop a real capture of the running app here
 > (`docs/screenshot.png`). The UI has a left telemetry panel (link state, arm
-> controls, attitude/GPS, altitude plot) and a central OpenStreetMap view.*
+> controls, artificial horizon, attitude/GPS/speed/battery, altitude plot) and
+> a central OpenStreetMap view with vehicle marker and breadcrumb trail.*
 
 ## Features
 
 - Live MAVLink link over UDP (`udpin` / `udpout`), reconnect with backoff
 - GCS heartbeat TX (1 Hz) so PX4 marks the link healthy
-- Map with vehicle marker, one-shot follow on first GPS fix, Recenter button
+- Map with vehicle marker, breadcrumb trail, one-shot follow on first GPS fix, Recenter button
 - Arrival-timestamped events (queue backlog cannot fake `LINK LOST`)
 - JSONL flight logging to `logs/flight-<unix>.jsonl` + `--replay` mode
 - Arm / disarm with confirmation dialog and `COMMAND_ACK` result
+- ARMED/DISARMED from `HEARTBEAT.base_mode` (SAFETY_ARMED bit; observed PX4 29 / 157)
+- Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise)
+- Artificial horizon (roll/pitch attitude indicator) with stale/unknown state
+- Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS`
 - Bounded UI channel with per-kind drop counters (never blocks the receiver)
 
 ## Requirements
@@ -109,7 +114,7 @@ Module roles:
 | `src/telemetry/` | Pure types & logic: events, parse, link state, GPS checks |
 | `src/mavlink/` | Threads + I/O: receiver, heartbeat sender, CLI, arm commands |
 | `src/logging/` | JSONL writer and replayer |
-| `src/ui/` | egui panels, map, arm dialog |
+| `src/ui/` | egui panels, artificial horizon, map + breadcrumb, arm dialog |
 | `src/main.rs` | Wiring + PX4 SITL integration tests (`#[ignore]`) |
 
 ## Measured numbers (real run)
