@@ -3,7 +3,8 @@ use crate::mavlink::{
 };
 use crate::telemetry::{
     Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
-    armed_from_base_mode, link_state, push_sample, stale_marker, valid_gps,
+    armed_from_base_mode, flight_mode_from_custom_mode, flight_mode_label, link_state, push_sample,
+    stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -51,6 +52,8 @@ pub struct GcsApp {
     last_heartbeat: Option<Instant>,
     // Raw HEARTBEAT.base_mode from the last heartbeat (None = never seen / legacy log)
     last_base_mode: Option<u8>,
+    // Raw HEARTBEAT.custom_mode from the last heartbeat (PX4 flight mode)
+    last_custom_mode: Option<u32>,
     transport: TransportState,
     // Latest transport error message, kept for display until the link recovers
     transport_error: Option<String>,
@@ -87,6 +90,7 @@ impl GcsApp {
             telemetry: Telemetry::default(),
             last_heartbeat: None,
             last_base_mode: None,
+            last_custom_mode: None,
             transport: TransportState::Connecting,
             transport_error: None,
             tx_error: None,
@@ -110,9 +114,13 @@ impl GcsApp {
             match event.kind {
                 // Use the receiver's arrival timestamp, not the drain time,
                 // so a backed-up queue cannot fake a LINK LOST
-                TelemetryEvent::Heartbeat { base_mode } => {
+                TelemetryEvent::Heartbeat {
+                    base_mode,
+                    custom_mode,
+                } => {
                     self.last_heartbeat = Some(event.received_at);
                     self.last_base_mode = base_mode;
+                    self.last_custom_mode = custom_mode;
                 }
                 TelemetryEvent::Attitude {
                     roll_deg,
@@ -349,6 +357,19 @@ impl eframe::App for GcsApp {
                     }
                     _ => {
                         ui.colored_label(egui::Color32::GRAY, "UNKNOWN");
+                    }
+                }
+                // Flight mode from HEARTBEAT.custom_mode (PX4 main/sub bits)
+                match (link, self.last_custom_mode) {
+                    (LinkState::Connected, Some(cm)) => {
+                        let mode = flight_mode_from_custom_mode(cm);
+                        ui.label(format!("Mode: {}", flight_mode_label(&mode)));
+                    }
+                    (LinkState::Connected, None) => {
+                        ui.label("Mode: UNKNOWN");
+                    }
+                    _ => {
+                        ui.label("Mode: UNKNOWN");
                     }
                 }
                 if let Some(err) = &self.transport_error {

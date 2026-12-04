@@ -19,6 +19,70 @@ pub fn armed_from_base_mode(base_mode: u8) -> bool {
     base_mode & SAFETY_ARMED != 0
 }
 
+// PX4 flight mode decoded from HEARTBEAT.custom_mode.
+// Layout observed live (PX4 SITL): main mode = bits 16..19, AUTO sub mode = bits 24..27.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlightMode {
+    Manual,
+    AltCtl,
+    PosCtl,
+    Acro,
+    Offboard,
+    Stabilized,
+    AutoReady,
+    AutoTakeoff,
+    AutoLoiter,
+    AutoMission,
+    AutoRtl,
+    AutoLand,
+    // Unrecognised main/sub combination; carries the raw custom_mode for display
+    Unknown(u32),
+}
+
+// Decodes PX4 custom_mode into a flight mode. Main mode in bits 16-19,
+// AUTO sub-mode in bits 24-27 (values observed via MAV_CMD_DO_SET_MODE on SITL).
+pub fn flight_mode_from_custom_mode(custom_mode: u32) -> FlightMode {
+    let main = (custom_mode >> 16) & 0xF;
+    let sub = (custom_mode >> 24) & 0xF;
+    match main {
+        1 => FlightMode::Manual,
+        2 => FlightMode::AltCtl,
+        3 => FlightMode::PosCtl,
+        4 => match sub {
+            1 => FlightMode::AutoReady,
+            2 => FlightMode::AutoTakeoff,
+            3 => FlightMode::AutoLoiter,
+            4 => FlightMode::AutoMission,
+            5 => FlightMode::AutoRtl,
+            6 => FlightMode::AutoLand,
+            _ => FlightMode::Unknown(custom_mode),
+        },
+        5 => FlightMode::Acro,
+        6 => FlightMode::Offboard,
+        7 => FlightMode::Stabilized,
+        _ => FlightMode::Unknown(custom_mode),
+    }
+}
+
+// Operator-facing label; unknown modes always show the raw custom_mode value.
+pub fn flight_mode_label(mode: &FlightMode) -> String {
+    match mode {
+        FlightMode::Manual => "MANUAL".into(),
+        FlightMode::AltCtl => "ALTCTL".into(),
+        FlightMode::PosCtl => "POSCTL".into(),
+        FlightMode::Acro => "ACRO".into(),
+        FlightMode::Offboard => "OFFBOARD".into(),
+        FlightMode::Stabilized => "STABILIZED".into(),
+        FlightMode::AutoReady => "AUTO READY".into(),
+        FlightMode::AutoTakeoff => "AUTO TAKEOFF".into(),
+        FlightMode::AutoLoiter => "AUTO LOITER".into(),
+        FlightMode::AutoMission => "AUTO MISSION".into(),
+        FlightMode::AutoRtl => "AUTO RTL".into(),
+        FlightMode::AutoLand => "AUTO LAND".into(),
+        FlightMode::Unknown(raw) => format!("Unknown (raw: {raw})"),
+    }
+}
+
 // Adds a [time, value] sample and drops samples older than the history window
 pub fn push_sample(history: &mut VecDeque<[f64; 2]>, time: f64, value: f64) {
     history.push_back([time, value]);
@@ -39,9 +103,12 @@ pub fn valid_gps(lat: f64, lon: f64) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum TelemetryEvent {
-    // base_mode: raw HEARTBEAT.base_mode; None = unknown (legacy unit-form logs)
+    // base_mode / custom_mode from HEARTBEAT; None = unknown (legacy unit-form logs)
     Heartbeat {
+        #[serde(default)]
         base_mode: Option<u8>,
+        #[serde(default)]
+        custom_mode: Option<u32>,
     },
     Attitude {
         roll_deg: f32,
@@ -82,6 +149,8 @@ enum FullEvent {
     Heartbeat {
         #[serde(default)]
         base_mode: Option<u8>,
+        #[serde(default)]
+        custom_mode: Option<u32>,
     },
     Attitude {
         roll_deg: f32,
@@ -104,7 +173,13 @@ enum FullEvent {
 impl From<FullEvent> for TelemetryEvent {
     fn from(e: FullEvent) -> Self {
         match e {
-            FullEvent::Heartbeat { base_mode } => TelemetryEvent::Heartbeat { base_mode },
+            FullEvent::Heartbeat {
+                base_mode,
+                custom_mode,
+            } => TelemetryEvent::Heartbeat {
+                base_mode,
+                custom_mode,
+            },
             FullEvent::Attitude {
                 roll_deg,
                 pitch_deg,
@@ -131,7 +206,10 @@ impl<'de> Deserialize<'de> for TelemetryEvent {
     {
         match TelemetryEventDe::deserialize(deserializer)? {
             TelemetryEventDe::LegacyUnit(LegacyUnitEvent::Heartbeat) => {
-                Ok(TelemetryEvent::Heartbeat { base_mode: None })
+                Ok(TelemetryEvent::Heartbeat {
+                    base_mode: None,
+                    custom_mode: None,
+                })
             }
             TelemetryEventDe::Full(e) => Ok(e.into()),
         }
@@ -244,6 +322,7 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
     match msg {
         MavMessage::HEARTBEAT(h) => Some(TelemetryEvent::Heartbeat {
             base_mode: Some(h.base_mode.bits()),
+            custom_mode: Some(h.custom_mode),
         }),
         MavMessage::ATTITUDE(a) => Some(TelemetryEvent::Attitude {
             roll_deg: a.roll.to_degrees(),
@@ -355,22 +434,26 @@ mod tests {
         // Observed live on PX4 SITL: disarmed base_mode=29, armed base_mode=157
         let disarmed = MavMessage::HEARTBEAT(mavlink::dialects::common::HEARTBEAT_DATA {
             base_mode: mavlink::dialects::common::MavModeFlag::from_bits_truncate(29),
+            custom_mode: 50_593_792, // 0x03040000 AUTO LOITER (idle default)
             ..Default::default()
         });
         assert_eq!(
             parse(1, disarmed),
             Some(TelemetryEvent::Heartbeat {
-                base_mode: Some(29)
+                base_mode: Some(29),
+                custom_mode: Some(50_593_792),
             })
         );
         let armed = MavMessage::HEARTBEAT(mavlink::dialects::common::HEARTBEAT_DATA {
             base_mode: mavlink::dialects::common::MavModeFlag::from_bits_truncate(157),
+            custom_mode: 50_593_792,
             ..Default::default()
         });
         assert_eq!(
             parse(1, armed),
             Some(TelemetryEvent::Heartbeat {
-                base_mode: Some(157)
+                base_mode: Some(157),
+                custom_mode: Some(50_593_792),
             })
         );
     }
@@ -387,19 +470,92 @@ mod tests {
     }
 
     #[test]
+    fn flight_mode_decodes_observed_px4_custom_modes() {
+        // Values observed live via MAV_CMD_DO_SET_MODE on PX4 SITL
+        assert_eq!(
+            flight_mode_from_custom_mode(50_593_792), // 0x03040000 idle default
+            FlightMode::AutoLoiter
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(65_536), // 0x00010000
+            FlightMode::Manual
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(131_072), // 0x00020000
+            FlightMode::AltCtl
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(196_608), // 0x00030000
+            FlightMode::PosCtl
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(327_680), // 0x00050000
+            FlightMode::Acro
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(393_216), // 0x00060000
+            FlightMode::Offboard
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(458_752), // 0x00070000
+            FlightMode::Stabilized
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(33_816_576), // 0x02040000
+            FlightMode::AutoTakeoff
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(67_371_008), // 0x04040000
+            FlightMode::AutoMission
+        );
+        assert_eq!(
+            flight_mode_from_custom_mode(84_148_224), // 0x05040000
+            FlightMode::AutoRtl
+        );
+        // Unknown main mode keeps the raw value
+        assert_eq!(
+            flight_mode_from_custom_mode(0x0009_0000),
+            FlightMode::Unknown(0x0009_0000)
+        );
+        assert_eq!(
+            flight_mode_label(&FlightMode::Unknown(12345)),
+            "Unknown (raw: 12345)"
+        );
+        assert_eq!(flight_mode_label(&FlightMode::AutoLoiter), "AUTO LOITER");
+    }
+
+    #[test]
     fn legacy_unit_heartbeat_log_line_still_loads() {
-        // Old JSONL: {"t_ms":0,"kind":"Heartbeat"} must parse with base_mode unknown
+        // Old JSONL: {"t_ms":0,"kind":"Heartbeat"} must parse with fields unknown
         let legacy = r#"{"t_ms":806,"kind":"Heartbeat"}"#;
         let record: crate::logging::LogRecord = serde_json::from_str(legacy).expect("legacy");
-        assert_eq!(record.kind, TelemetryEvent::Heartbeat { base_mode: None });
+        assert_eq!(
+            record.kind,
+            TelemetryEvent::Heartbeat {
+                base_mode: None,
+                custom_mode: None,
+            }
+        );
 
-        // New form carries the observed raw value
-        let modern = r#"{"t_ms":10,"kind":{"Heartbeat":{"base_mode":157}}}"#;
+        // Mid-form logs (base_mode only) load via #[serde(default)] on custom_mode
+        let mid = r#"{"t_ms":10,"kind":{"Heartbeat":{"base_mode":157}}}"#;
+        let record: crate::logging::LogRecord = serde_json::from_str(mid).expect("mid");
+        assert_eq!(
+            record.kind,
+            TelemetryEvent::Heartbeat {
+                base_mode: Some(157),
+                custom_mode: None,
+            }
+        );
+
+        // Full form carries both observed raw values
+        let modern = r#"{"t_ms":10,"kind":{"Heartbeat":{"base_mode":29,"custom_mode":50593792}}}"#;
         let record: crate::logging::LogRecord = serde_json::from_str(modern).expect("modern");
         assert_eq!(
             record.kind,
             TelemetryEvent::Heartbeat {
-                base_mode: Some(157)
+                base_mode: Some(29),
+                custom_mode: Some(50_593_792),
             }
         );
     }

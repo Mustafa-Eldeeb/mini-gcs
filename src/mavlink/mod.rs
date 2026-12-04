@@ -286,7 +286,10 @@ mod tests {
         let stats = Stats::default();
         assert!(forward(
             &tx,
-            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            Event::now(TelemetryEvent::Heartbeat {
+                base_mode: None,
+                custom_mode: None,
+            }),
             &stats
         ));
         assert!(forward(
@@ -319,13 +322,19 @@ mod tests {
         let stats = Stats::default();
         assert!(forward(
             &tx,
-            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            Event::now(TelemetryEvent::Heartbeat {
+                base_mode: None,
+                custom_mode: None,
+            }),
             &stats
         ));
         // The channel holds one event and nobody reads it, so this one must be dropped
         assert!(forward(
             &tx,
-            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            Event::now(TelemetryEvent::Heartbeat {
+                base_mode: None,
+                custom_mode: None,
+            }),
             &stats
         ));
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
@@ -337,7 +346,10 @@ mod tests {
         drop(rx);
         assert!(!forward(
             &tx,
-            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            Event::now(TelemetryEvent::Heartbeat {
+                base_mode: None,
+                custom_mode: None,
+            }),
             &Stats::default()
         ));
     }
