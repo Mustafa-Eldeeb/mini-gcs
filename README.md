@@ -9,7 +9,8 @@ and can replay that log without a vehicle.
 > *Screenshot placeholder — drop a real capture of the running app here
 > (`docs/screenshot.png`). The UI has a left telemetry panel (link state, arm
 > controls, artificial horizon, attitude/GPS/speed/battery, altitude plot) and
-> a central OpenStreetMap view with vehicle marker and breadcrumb trail.*
+> central OpenStreetMap view with vehicle marker, breadcrumb trail, and
+> orange mission path when Plan mode is on.*
 
 ## Features
 
@@ -23,6 +24,8 @@ and can replay that log without a vehicle.
 - Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise)
 - Artificial horizon (roll/pitch attitude indicator) with stale/unknown state
 - Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS`
+- Mission planning: left-click to add waypoints (default 50 m AGL), right-click to remove nearest
+- Mission upload: `MISSION_COUNT` → answer `MISSION_REQUEST_INT` with `MISSION_ITEM_INT` → `MISSION_ACK` (accepted / denied / failed / timeout)
 - Bounded UI channel with per-kind drop counters (never blocks the receiver)
 
 ## Requirements
@@ -112,9 +115,9 @@ Module roles:
 | Module | Responsibility |
 |--------|----------------|
 | `src/telemetry/` | Pure types & logic: events, parse, link state, GPS checks |
-| `src/mavlink/` | Threads + I/O: receiver, heartbeat sender, CLI, arm commands |
+| `src/mavlink/` | Threads + I/O: receiver, heartbeat sender, CLI, arm + mission builders |
 | `src/logging/` | JSONL writer and replayer |
-| `src/ui/` | egui panels, artificial horizon, map + breadcrumb, arm dialog |
+| `src/ui/` | egui panels, artificial horizon, map + breadcrumb + plan mode, arm/mission dialogs |
 | `src/main.rs` | Wiring + PX4 SITL integration tests (`#[ignore]`) |
 
 ## Measured numbers (real run)
@@ -137,13 +140,14 @@ Transport ×2 → **≈ 100 parsed events/s** on that link.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test                          # unit + loopback (SITL tests ignored)
-cargo test px4_sitl -- --ignored    # needs docker px4-sitl
+cargo test px4_sitl_round -- --ignored    # needs docker px4-sitl
 cargo test px4_sitl_arm -- --ignored
+cargo test px4_sitl_mission_upload -- --ignored
 ```
 
 ## Known limitations
 
-- **No mission planning, no waypoint upload, no parameter editing** — telemetry + arm only.
+- **Mission planning is basic:** fixed 50 m relative altitude, no per-waypoint edit, no takeoff/RTL items, no parameter editing.
 - **Single vehicle:** first heartbeat’s system id wins; no multi-vehicle list.
 - **Arm button needs a known vehicle sysid** (from a heartbeat) and `Connected` link.
 - **Replay is not a simulator:** it only re-drives the UI; no commands out.
