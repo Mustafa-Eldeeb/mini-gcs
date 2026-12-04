@@ -1,0 +1,150 @@
+# Mini GCS
+
+A small desktop ground-control station written in Rust. It connects to a MAVLink
+vehicle (or PX4 SITL), shows live telemetry on a map, records a JSONL flight log,
+and can replay that log without a vehicle.
+
+![screenshot placeholder](docs/screenshot.png)
+
+> *Screenshot placeholder — drop a real capture of the running app here
+> (`docs/screenshot.png`). The UI has a left telemetry panel (link state, arm
+> controls, attitude/GPS, altitude plot) and a central OpenStreetMap view.*
+
+## Features
+
+- Live MAVLink link over UDP (`udpin` / `udpout`), reconnect with backoff
+- GCS heartbeat TX (1 Hz) so PX4 marks the link healthy
+- Map with vehicle marker, one-shot follow on first GPS fix, Recenter button
+- Arrival-timestamped events (queue backlog cannot fake `LINK LOST`)
+- JSONL flight logging to `logs/flight-<unix>.jsonl` + `--replay` mode
+- Arm / disarm with confirmation dialog and `COMMAND_ACK` result
+- Bounded UI channel with per-kind drop counters (never blocks the receiver)
+
+## Requirements
+
+- Rust stable (edition 2024)
+- For live use: a MAVLink endpoint, or Docker for PX4 SITL
+- Linux desktop libraries for `eframe` (see CI workflow for the apt package list)
+
+## Run PX4 SITL (Docker)
+
+```bash
+docker run -d --network host --name px4-sitl px4io/px4-sitl:latest
+```
+
+PX4’s GCS mavlink link listens on UDP **18570** and streams to whoever last sent
+it valid frames. Stop/restart with `docker stop px4-sitl` / `docker start px4-sitl`.
+
+## Run the app
+
+```bash
+# Live link to SITL (default endpoint is udpin:0.0.0.0:14550)
+cargo run --release -- udpout:127.0.0.1:18570
+```
+
+```bash
+# Replay a recorded log (no vehicle, no GCS heartbeat TX, REPLAY MODE banner)
+cargo run --release -- --replay samples/flight-sample.jsonl
+```
+
+CLI:
+
+| Form | Meaning |
+|------|---------|
+| `mini-gcs [endpoint]` | MAVLink endpoint (default `udpin:0.0.0.0:14550`) |
+| `mini-gcs --replay <file>` | Replay a JSONL log in a loop |
+| both | Endpoint is ignored while replaying |
+
+## Record and replay
+
+- **Record:** in live mode the receiver writes `logs/flight-<unix>.jsonl`
+  (one JSON object per line: `t_ms` + event) *before* handing the event to the
+  UI, so UI drops never lose log data. `logs/` is gitignored.
+- **Replay:** `--replay <file>` reads the file (skipping damaged lines), sends
+  events at their recorded gaps, loops forever, and re-stamps `received_at` at
+  send time. Commands and heartbeat TX are disabled.
+- **Sample:** [`samples/flight-sample.jsonl`](samples/flight-sample.jsonl) —
+  ~20.7 s of live PX4 traffic, 195 KB (a full 30 s at the default 50 Hz streams
+  is ~290 KB, over the 200 KB sample budget).
+
+```bash
+# Re-record the sample against a running px4-sitl container
+cargo test record_sample_log -- --ignored --nocapture
+```
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph threads [Threads]
+        RX[spawn_receiver<br/>connect / recv / parse / log]
+        TX[spawn_sender<br/>GCS heartbeat 1 Hz]
+        RP[spawn_replayer<br/>--replay only]
+        UI[eframe GcsApp<br/>~30 FPS UI thread]
+    end
+
+    subgraph shared [Shared state]
+        SC[SharedConn<br/>Mutex Option Arc Connection]
+        ST[Stats atomics<br/>received / dropped]
+        VID[VehicleId sysid]
+    end
+
+    CH["sync_channel 256<br/>Event received_at + kind<br/>try_send / drop on full"]
+
+    RX -->|log first| LOG[(logs/*.jsonl)]
+    RX -->|forward| CH
+    RP -->|forward stamped now| CH
+    CH --> UI
+    TX -->|send heartbeat| SC
+    RX -->|install / clear| SC
+    UI -->|send_message arm/disarm| SC
+    RX -->|store sysid| VID
+    UI -->|read counters| ST
+```
+
+Module roles:
+
+| Module | Responsibility |
+|--------|----------------|
+| `src/telemetry/` | Pure types & logic: events, parse, link state, GPS checks |
+| `src/mavlink/` | Threads + I/O: receiver, heartbeat sender, CLI, arm commands |
+| `src/logging/` | JSONL writer and replayer |
+| `src/ui/` | egui panels, map, arm dialog |
+| `src/main.rs` | Wiring + PX4 SITL integration tests (`#[ignore]`) |
+
+## Measured numbers (real run)
+
+Probe against `px4-sitl` (Docker, host network), 5 s with a UI-equivalent drain
+every 16 ms:
+
+| Metric | Value |
+|--------|------:|
+| MAVLink frames received | 1479 (**≈ 296 msgs/s**) |
+| Events delivered to UI | 398 (**≈ 80 events/s**) |
+| Dropped (channel full) | **0** |
+
+Sample log composition (20.7 s): Attitude ×1022, Position ×1021, Heartbeat ×20,
+Transport ×2 → **≈ 100 parsed events/s** on that link.
+
+## Tests
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test                          # unit + loopback (SITL tests ignored)
+cargo test px4_sitl -- --ignored    # needs docker px4-sitl
+cargo test px4_sitl_arm -- --ignored
+```
+
+## Known limitations
+
+- **No mission planning, no waypoint upload, no parameter editing** — telemetry + arm only.
+- **Single vehicle:** first heartbeat’s system id wins; no multi-vehicle list.
+- **Arm button needs a known vehicle sysid** (from a heartbeat) and `Connected` link.
+- **Replay is not a simulator:** it only re-drives the UI; no commands out.
+- **Sample log is ~21 s, not 30 s** — full-rate 30 s exceeded the 200 KB budget.
+- **JSONL/replay were added in this branch** (they did not exist in the original code).
+- **CI not executed on GitHub in this environment** — the workflow is written and
+  the same three commands pass locally; Actions itself was not run here.
+- **No screenshot yet** — placeholder path only.
+- Map tiles require network access (OpenStreetMap via `walkers`).
