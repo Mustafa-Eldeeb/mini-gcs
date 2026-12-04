@@ -30,6 +30,14 @@ pub const CHANNEL_CAPACITY: usize = 256;
 // Consecutive recv errors after which the socket is torn down and reconnected
 pub const MAX_RECV_ERRORS_BEFORE_RECONNECT: u32 = 5;
 
+// A Parse error means the frame was already consumed by the decoder (CRC
+// passed) but a field could not be modelled — e.g. MavCmd=0 has no enum
+// variant. That is not a dead transport: skip the frame, keep the link.
+// Io errors still mean the socket itself failed.
+pub fn recv_error_is_transport_failure(e: &mavlink::error::MessageReadError) -> bool {
+    !matches!(e, mavlink::error::MessageReadError::Parse(_))
+}
+
 // Sends without ever blocking: if the UI is behind and the channel is full, the event is
 // dropped and counted per kind. Returns false when the UI side is gone and the thread should stop.
 pub fn forward(tx: &mpsc::SyncSender<Event>, event: Event, stats: &Stats) -> bool {
@@ -204,9 +212,18 @@ pub fn spawn_receiver(
                         return;
                     }
                     let mut recv_errors: u32 = 0;
+                    let mut had_transport_error = false;
                     loop {
                         match conn.recv() {
                             Ok((header, msg)) => {
+                                // A later success clears a transient Io failure
+                                // without waiting for a full reconnect cycle.
+                                if had_transport_error {
+                                    had_transport_error = false;
+                                    if !emit!(TelemetryEvent::Transport(TransportEvent::Up)) {
+                                        return;
+                                    }
+                                }
                                 recv_errors = 0;
                                 stats.received.fetch_add(1, Ordering::Relaxed);
                                 let sysid = header.system_id;
@@ -221,6 +238,11 @@ pub fn spawn_receiver(
                                 }
                             }
                             Err(e) => {
+                                if !recv_error_is_transport_failure(&e) {
+                                    // Frame already consumed; do not latch
+                                    // CONNECTION ERROR or count toward reconnect.
+                                    continue;
+                                }
                                 // Surface the error in the UI instead of only printing it
                                 let event = TelemetryEvent::Transport(TransportEvent::Failed(
                                     format!("recv error: {e:?}"),
@@ -228,6 +250,7 @@ pub fn spawn_receiver(
                                 if !emit!(event) {
                                     return;
                                 }
+                                had_transport_error = true;
                                 recv_errors += 1;
                                 if recv_errors >= MAX_RECV_ERRORS_BEFORE_RECONNECT {
                                     // Tear the connection down and go through the
@@ -383,6 +406,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_errors_are_not_transport_failures() {
+        // Observed on PX4 SITL: MavCmd=0 has no enum variant, so the dialect
+        // returns InvalidEnum after the frame is already consumed.
+        let parse =
+            mavlink::error::MessageReadError::Parse(mavlink::error::ParserError::InvalidEnum {
+                enum_type: "MavCmd",
+                value: 0,
+            });
+        assert!(!recv_error_is_transport_failure(&parse));
+        let unknown =
+            mavlink::error::MessageReadError::Parse(mavlink::error::ParserError::UnknownMessage {
+                id: 999_999,
+            });
+        assert!(!recv_error_is_transport_failure(&unknown));
+        let io = mavlink::error::MessageReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "peer gone",
+        ));
+        assert!(recv_error_is_transport_failure(&io));
+    }
+
+    #[test]
     fn parse_cli_handles_replay_and_endpoint() {
         assert_eq!(
             parse_cli(["gcs".into()]),
@@ -533,6 +578,137 @@ mod tests {
         assert!(
             saw_vehicle_heartbeat,
             "GCS never received the vehicle heartbeat"
+        );
+    }
+
+    // A COMMAND_ACK whose command field is 0 fails enum decode (no MavCmd
+    // variant). That must not latch CONNECTION ERROR: heartbeats after the
+    // bad frame still have to arrive with no Transport::Failed in between.
+    #[test]
+    fn mavcmd_zero_frame_does_not_fail_the_link() {
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let vehicle = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        vehicle
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        let vehicle_id = Arc::new(VehicleId::default());
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            Arc::clone(&vehicle_id),
+            format!("udpout:127.0.0.1:{port}"),
+            None,
+        );
+        spawn_sender(shared, tx, Arc::clone(&stats));
+
+        let mut buf = [0u8; 512];
+        let mut gcs_addr = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while gcs_addr.is_none() && Instant::now() < deadline {
+            match vehicle.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let mut reader = mavlink::MavlinkReader::new(Cursor::new(&buf[..n]));
+                    if let Ok((_, MavMessage::HEARTBEAT(hb))) =
+                        reader.read_any_message::<MavMessage>()
+                        && hb.mavtype == MavType::MAV_TYPE_GCS
+                    {
+                        gcs_addr = Some(from);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let gcs_addr = gcs_addr.expect("GCS source address known after heartbeat");
+
+        let send_raw = |bytes: &[u8]| {
+            vehicle.send_to(bytes, gcs_addr).unwrap();
+        };
+
+        // 1) healthy vehicle heartbeat
+        let mut frame = mavlink::MAVLinkV2MessageRaw::new();
+        frame.serialize_message(
+            mavlink::MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
+            &MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+                custom_mode: 0,
+                mavtype: MavType::MAV_TYPE_QUADROTOR,
+                autopilot: MavAutopilot::MAV_AUTOPILOT_PX4,
+                base_mode: MavModeFlag::DEFAULT,
+                system_status: MavState::MAV_STATE_STANDBY,
+                mavlink_version: HEARTBEAT_DATA::DEFAULT.mavlink_version,
+            }),
+        );
+        send_raw(frame.raw_bytes());
+
+        // 2) COMMAND_ACK with command=0 (MavCmd has no 0 variant on the wire)
+        let mut bad = mavlink::MAVLinkV2MessageRaw::new();
+        bad.serialize_message(
+            mavlink::MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 1,
+            },
+            &MavMessage::COMMAND_ACK(mavlink::dialects::common::COMMAND_ACK_DATA::default()),
+        );
+        let mut bad_bytes = bad.raw_bytes().to_vec();
+        // MAVLink2: payload starts at offset 10; first field is command (u16 LE)
+        assert!(bad_bytes.len() > 12, "frame too short to patch");
+        let payload_len = bad_bytes[1] as usize;
+        bad_bytes[10] = 0;
+        bad_bytes[11] = 0;
+        // Recompute CRC after the patch so the frame is accepted then fails enum decode
+        let header_size = 9usize; // MAVLink2 min header
+        let crc = mavlink::calculate_crc(&bad_bytes[1..1 + header_size + payload_len], 143);
+        let crc_at = 1 + header_size + payload_len;
+        bad_bytes[crc_at..crc_at + 2].copy_from_slice(&crc.to_le_bytes());
+        send_raw(&bad_bytes);
+
+        // 3) another healthy heartbeat after the bad frame
+        frame.serialize_message(
+            mavlink::MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 2,
+            },
+            &MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+                custom_mode: 0,
+                mavtype: MavType::MAV_TYPE_QUADROTOR,
+                autopilot: MavAutopilot::MAV_AUTOPILOT_PX4,
+                base_mode: MavModeFlag::DEFAULT,
+                system_status: MavState::MAV_STATE_STANDBY,
+                mavlink_version: HEARTBEAT_DATA::DEFAULT.mavlink_version,
+            }),
+        );
+        send_raw(frame.raw_bytes());
+
+        let mut heartbeats = 0u32;
+        let mut failed = 0u32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && heartbeats < 2 {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) => match event.kind {
+                    TelemetryEvent::Heartbeat { .. } => heartbeats += 1,
+                    TelemetryEvent::Transport(TransportEvent::Failed(_)) => failed += 1,
+                    _ => {}
+                },
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(failed, 0, "parse error must not emit Transport::Failed");
+        assert!(
+            heartbeats >= 2,
+            "expected heartbeats before and after bad frame, got {heartbeats}"
         );
     }
 }
