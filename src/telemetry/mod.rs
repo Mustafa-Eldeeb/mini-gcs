@@ -1,5 +1,5 @@
 use mavlink::dialects::common::MavMessage;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -10,6 +10,14 @@ pub const TELEMETRY_STALE: Duration = Duration::from_secs(3);
 pub const HISTORY_SECS: f64 = 60.0;
 // GCS system id used when parsing (loop-back of our own frames is rejected)
 pub const GCS_SYSTEM_ID: u8 = 255;
+// MAV_MODE_FLAG_SAFETY_ARMED — bit 7 of HEARTBEAT.base_mode (observed: 29 vs 157 on PX4)
+pub const SAFETY_ARMED: u8 = 128;
+
+// True when the MAV_MODE_FLAG_SAFETY_ARMED bit is set in base_mode.
+// Observed live on PX4 SITL: disarmed base_mode=29, armed base_mode=157 (29|128).
+pub fn armed_from_base_mode(base_mode: u8) -> bool {
+    base_mode & SAFETY_ARMED != 0
+}
 
 // Adds a [time, value] sample and drops samples older than the history window
 pub fn push_sample(history: &mut VecDeque<[f64; 2]>, time: f64, value: f64) {
@@ -29,9 +37,12 @@ pub fn valid_gps(lat: f64, lon: f64) -> bool {
         && !(lat == 0.0 && lon == 0.0)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum TelemetryEvent {
-    Heartbeat,
+    // base_mode: raw HEARTBEAT.base_mode; None = unknown (legacy unit-form logs)
+    Heartbeat {
+        base_mode: Option<u8>,
+    },
     Attitude {
         roll_deg: f32,
         pitch_deg: f32,
@@ -51,6 +62,80 @@ pub enum TelemetryEvent {
     Transport(TransportEvent),
     // A transmit error (Some) or its recovery (None)
     TxError(Option<String>),
+}
+
+// Shadow used only for Deserialize so legacy logs with unit `"Heartbeat"` still load.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TelemetryEventDe {
+    LegacyUnit(LegacyUnitEvent),
+    Full(FullEvent),
+}
+
+#[derive(Deserialize)]
+enum LegacyUnitEvent {
+    Heartbeat,
+}
+
+#[derive(Deserialize)]
+enum FullEvent {
+    Heartbeat {
+        #[serde(default)]
+        base_mode: Option<u8>,
+    },
+    Attitude {
+        roll_deg: f32,
+        pitch_deg: f32,
+        yaw_deg: f32,
+    },
+    Position {
+        lat: f64,
+        lon: f64,
+        alt_m: f64,
+    },
+    CommandAck {
+        command: u16,
+        result: u8,
+    },
+    Transport(TransportEvent),
+    TxError(Option<String>),
+}
+
+impl From<FullEvent> for TelemetryEvent {
+    fn from(e: FullEvent) -> Self {
+        match e {
+            FullEvent::Heartbeat { base_mode } => TelemetryEvent::Heartbeat { base_mode },
+            FullEvent::Attitude {
+                roll_deg,
+                pitch_deg,
+                yaw_deg,
+            } => TelemetryEvent::Attitude {
+                roll_deg,
+                pitch_deg,
+                yaw_deg,
+            },
+            FullEvent::Position { lat, lon, alt_m } => TelemetryEvent::Position { lat, lon, alt_m },
+            FullEvent::CommandAck { command, result } => {
+                TelemetryEvent::CommandAck { command, result }
+            }
+            FullEvent::Transport(t) => TelemetryEvent::Transport(t),
+            FullEvent::TxError(e) => TelemetryEvent::TxError(e),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TelemetryEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match TelemetryEventDe::deserialize(deserializer)? {
+            TelemetryEventDe::LegacyUnit(LegacyUnitEvent::Heartbeat) => {
+                Ok(TelemetryEvent::Heartbeat { base_mode: None })
+            }
+            TelemetryEventDe::Full(e) => Ok(e.into()),
+        }
+    }
 }
 
 // What the receiver thread knows about the connection underneath the telemetry
@@ -110,7 +195,7 @@ impl Stats {
     pub fn count_drop(&self, kind: &TelemetryEvent) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         match kind {
-            TelemetryEvent::Heartbeat => {
+            TelemetryEvent::Heartbeat { .. } => {
                 self.dropped_heartbeat.fetch_add(1, Ordering::Relaxed);
             }
             TelemetryEvent::Attitude { .. } => {
@@ -157,7 +242,9 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
         return None;
     }
     match msg {
-        MavMessage::HEARTBEAT(_) => Some(TelemetryEvent::Heartbeat),
+        MavMessage::HEARTBEAT(h) => Some(TelemetryEvent::Heartbeat {
+            base_mode: Some(h.base_mode.bits()),
+        }),
         MavMessage::ATTITUDE(a) => Some(TelemetryEvent::Attitude {
             roll_deg: a.roll.to_degrees(),
             pitch_deg: a.pitch.to_degrees(),
@@ -176,7 +263,7 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LinkState {
     Waiting,
     Connected,
@@ -261,6 +348,60 @@ mod tests {
             None
         );
         assert!(parse(1, MavMessage::HEARTBEAT(Default::default())).is_some());
+    }
+
+    #[test]
+    fn heartbeat_carries_raw_base_mode() {
+        // Observed live on PX4 SITL: disarmed base_mode=29, armed base_mode=157
+        let disarmed = MavMessage::HEARTBEAT(mavlink::dialects::common::HEARTBEAT_DATA {
+            base_mode: mavlink::dialects::common::MavModeFlag::from_bits_truncate(29),
+            ..Default::default()
+        });
+        assert_eq!(
+            parse(1, disarmed),
+            Some(TelemetryEvent::Heartbeat {
+                base_mode: Some(29)
+            })
+        );
+        let armed = MavMessage::HEARTBEAT(mavlink::dialects::common::HEARTBEAT_DATA {
+            base_mode: mavlink::dialects::common::MavModeFlag::from_bits_truncate(157),
+            ..Default::default()
+        });
+        assert_eq!(
+            parse(1, armed),
+            Some(TelemetryEvent::Heartbeat {
+                base_mode: Some(157)
+            })
+        );
+    }
+
+    #[test]
+    fn armed_flag_is_bit_7_of_base_mode() {
+        // PX4 SITL observed values (raw base_mode)
+        assert!(!armed_from_base_mode(29)); // disarmed: STABILIZE|GUIDED|AUTO|CUSTOM
+        assert!(armed_from_base_mode(157)); // armed: 128|29
+        assert!(armed_from_base_mode(SAFETY_ARMED));
+        assert!(!armed_from_base_mode(0));
+        assert!(!armed_from_base_mode(127));
+        assert!(armed_from_base_mode(128));
+    }
+
+    #[test]
+    fn legacy_unit_heartbeat_log_line_still_loads() {
+        // Old JSONL: {"t_ms":0,"kind":"Heartbeat"} must parse with base_mode unknown
+        let legacy = r#"{"t_ms":806,"kind":"Heartbeat"}"#;
+        let record: crate::logging::LogRecord = serde_json::from_str(legacy).expect("legacy");
+        assert_eq!(record.kind, TelemetryEvent::Heartbeat { base_mode: None });
+
+        // New form carries the observed raw value
+        let modern = r#"{"t_ms":10,"kind":{"Heartbeat":{"base_mode":157}}}"#;
+        let record: crate::logging::LogRecord = serde_json::from_str(modern).expect("modern");
+        assert_eq!(
+            record.kind,
+            TelemetryEvent::Heartbeat {
+                base_mode: Some(157)
+            }
+        );
     }
 
     #[test]

@@ -177,7 +177,7 @@ mod tests {
 
         let hb = LogRecord {
             t_ms: 0,
-            kind: TelemetryEvent::Heartbeat,
+            kind: TelemetryEvent::Heartbeat { base_mode: None },
         };
         assert_eq!(
             parse_line(&serde_json::to_string(&hb).unwrap()).unwrap(),
@@ -200,7 +200,7 @@ mod tests {
             std::env::temp_dir().join(format!("mini-gcs-damaged-{}.jsonl", std::process::id()));
         let good = serde_json::to_string(&LogRecord {
             t_ms: 10,
-            kind: TelemetryEvent::Heartbeat,
+            kind: TelemetryEvent::Heartbeat { base_mode: None },
         })
         .unwrap();
         let content = format!(
@@ -211,7 +211,10 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].t_ms, 10);
-        assert_eq!(records[0].kind, TelemetryEvent::Heartbeat);
+        assert_eq!(
+            records[0].kind,
+            TelemetryEvent::Heartbeat { base_mode: None }
+        );
     }
 
     #[test]
@@ -220,7 +223,7 @@ mod tests {
         let records = vec![
             LogRecord {
                 t_ms: 0,
-                kind: TelemetryEvent::Heartbeat,
+                kind: TelemetryEvent::Heartbeat { base_mode: None },
             },
             LogRecord {
                 t_ms: 40,
@@ -254,7 +257,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert_eq!(kinds.len(), 3);
-        assert_eq!(kinds[0], TelemetryEvent::Heartbeat);
+        assert_eq!(kinds[0], TelemetryEvent::Heartbeat { base_mode: None });
         assert!(
             matches!(kinds[1], TelemetryEvent::Attitude { .. }),
             "second event should be attitude"
@@ -279,7 +282,7 @@ mod tests {
             std::env::temp_dir().join(format!("mini-gcs-write-{}.jsonl", std::process::id()));
         {
             let mut writer = LogWriter::create_at(&path).unwrap();
-            writer.write(&TelemetryEvent::Heartbeat);
+            writer.write(&TelemetryEvent::Heartbeat { base_mode: None });
             writer.write(&TelemetryEvent::Attitude {
                 roll_deg: 0.5,
                 pitch_deg: -0.5,
@@ -290,7 +293,10 @@ mod tests {
         let records = load_records(&path).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].kind, TelemetryEvent::Heartbeat);
+        assert_eq!(
+            records[0].kind,
+            TelemetryEvent::Heartbeat { base_mode: None }
+        );
         assert!(
             matches!(records[1].kind, TelemetryEvent::Attitude { .. }),
             "second record should be attitude"

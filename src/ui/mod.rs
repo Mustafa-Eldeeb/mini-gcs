@@ -3,7 +3,7 @@ use crate::mavlink::{
 };
 use crate::telemetry::{
     Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
-    link_state, push_sample, stale_marker, valid_gps,
+    armed_from_base_mode, link_state, push_sample, stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -49,6 +49,8 @@ pub struct GcsApp {
     telemetry: Telemetry,
     // Arrival time of the last heartbeat, as stamped by the receiver thread
     last_heartbeat: Option<Instant>,
+    // Raw HEARTBEAT.base_mode from the last heartbeat (None = never seen / legacy log)
+    last_base_mode: Option<u8>,
     transport: TransportState,
     // Latest transport error message, kept for display until the link recovers
     transport_error: Option<String>,
@@ -84,6 +86,7 @@ impl GcsApp {
             stats,
             telemetry: Telemetry::default(),
             last_heartbeat: None,
+            last_base_mode: None,
             transport: TransportState::Connecting,
             transport_error: None,
             tx_error: None,
@@ -107,7 +110,10 @@ impl GcsApp {
             match event.kind {
                 // Use the receiver's arrival timestamp, not the drain time,
                 // so a backed-up queue cannot fake a LINK LOST
-                TelemetryEvent::Heartbeat => self.last_heartbeat = Some(event.received_at),
+                TelemetryEvent::Heartbeat { base_mode } => {
+                    self.last_heartbeat = Some(event.received_at);
+                    self.last_base_mode = base_mode;
+                }
                 TelemetryEvent::Attitude {
                     roll_deg,
                     pitch_deg,
@@ -325,6 +331,26 @@ impl eframe::App for GcsApp {
                         ui.colored_label(egui::Color32::RED, "CONNECTION ERROR")
                     }
                 };
+                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
+                // Armed state at the top of the panel: UNKNOWN unless the link is
+                // Connected and a heartbeat carried base_mode (PX4: 29 / 157).
+                match (link, self.last_base_mode) {
+                    (LinkState::Connected, Some(bm)) if armed_from_base_mode(bm) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 140, 0),
+                            format!("ARMED (base_mode={bm})"),
+                        );
+                    }
+                    (LinkState::Connected, Some(bm)) => {
+                        ui.colored_label(egui::Color32::GRAY, format!("DISARMED (base_mode={bm})"));
+                    }
+                    (LinkState::Connected, None) => {
+                        ui.colored_label(egui::Color32::GRAY, "UNKNOWN");
+                    }
+                    _ => {
+                        ui.colored_label(egui::Color32::GRAY, "UNKNOWN");
+                    }
+                }
                 if let Some(err) = &self.transport_error {
                     ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
                 }
@@ -341,7 +367,6 @@ impl eframe::App for GcsApp {
                 ));
 
                 ui.separator();
-                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
                 self.show_arm_ui(ui, link);
 
                 ui.separator();
@@ -419,5 +444,25 @@ mod tests {
         assert!(north.x.abs() < 0.001 && (north.y + 10.0).abs() < 0.001);
         let east = heading_offset(90.0, 10.0);
         assert!((east.x - 10.0).abs() < 0.001 && east.y.abs() < 0.001);
+    }
+
+    #[test]
+    fn armed_label_unknown_when_link_not_connected() {
+        // Pure display rule: only Connected + known base_mode yields ARMED/DISARMED
+        let now = Instant::now();
+        let up = TransportState::Up;
+        // No heartbeat → Waiting → UNKNOWN regardless of a remembered base_mode
+        let link = link_state(None, &up, now);
+        assert_ne!(link, LinkState::Connected);
+        // Stale heartbeat → Lost → UNKNOWN
+        let lost = link_state(Some(now - Duration::from_secs(5)), &up, now);
+        assert_eq!(lost, LinkState::Lost);
+    }
+
+    #[test]
+    fn armed_label_from_observed_px4_base_modes() {
+        // Observed live: disarmed=29, armed=157
+        assert!(!armed_from_base_mode(29));
+        assert!(armed_from_base_mode(157));
     }
 }

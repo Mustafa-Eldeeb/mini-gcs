@@ -206,7 +206,7 @@ pub fn spawn_receiver(
                                 let Some(kind) = parse(sysid, msg) else {
                                     continue;
                                 };
-                                if matches!(kind, TelemetryEvent::Heartbeat) {
+                                if matches!(kind, TelemetryEvent::Heartbeat { .. }) {
                                     vehicle.store_from_heartbeat(sysid);
                                 }
                                 if !emit!(kind) {
@@ -284,7 +284,11 @@ mod tests {
     fn per_kind_drop_counters_track_each_event_type() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let stats = Stats::default();
-        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            &stats
+        ));
         assert!(forward(
             &tx,
             Event::now(TelemetryEvent::Attitude {
@@ -313,9 +317,17 @@ mod tests {
     fn full_channel_drops_instead_of_blocking() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let stats = Stats::default();
-        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            &stats
+        ));
         // The channel holds one event and nobody reads it, so this one must be dropped
-        assert!(forward(&tx, Event::now(TelemetryEvent::Heartbeat), &stats));
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
+            &stats
+        ));
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
     }
 
@@ -325,7 +337,7 @@ mod tests {
         drop(rx);
         assert!(!forward(
             &tx,
-            Event::now(TelemetryEvent::Heartbeat),
+            Event::now(TelemetryEvent::Heartbeat { base_mode: None }),
             &Stats::default()
         ));
     }
@@ -489,7 +501,7 @@ mod tests {
         while Instant::now() < deadline && !saw_vehicle_heartbeat {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(event) => {
-                    if event.kind == TelemetryEvent::Heartbeat {
+                    if matches!(event.kind, TelemetryEvent::Heartbeat { .. }) {
                         saw_vehicle_heartbeat = true;
                     }
                 }

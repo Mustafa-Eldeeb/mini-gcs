@@ -181,7 +181,7 @@ mod tests {
         // 1) PX4 heartbeats must reach the GCS event channel
         assert!(
             wait_for_event(&rx, Duration::from_secs(15), |e| {
-                matches!(e, TelemetryEvent::Heartbeat)
+                matches!(e, TelemetryEvent::Heartbeat { .. })
             }),
             "no heartbeat from PX4 SITL"
         );
@@ -217,7 +217,7 @@ mod tests {
         while Instant::now() < deadline {
             while let Ok(ev) = rx.try_recv() {
                 match ev.kind {
-                    TelemetryEvent::Heartbeat => last_hb = Some(ev.received_at),
+                    TelemetryEvent::Heartbeat { .. } => last_hb = Some(ev.received_at),
                     TelemetryEvent::Transport(TransportEvent::Connecting) => {
                         transport = TransportState::Connecting
                     }
@@ -248,7 +248,7 @@ mod tests {
 
         assert!(
             wait_for_event(&rx, Duration::from_secs(30), |e| {
-                matches!(e, TelemetryEvent::Heartbeat)
+                matches!(e, TelemetryEvent::Heartbeat { .. })
             }),
             "no heartbeat after PX4 restart"
         );
@@ -288,7 +288,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         while vehicle.load().is_none() && Instant::now() < deadline {
             while let Ok(ev) = rx.try_recv() {
-                if matches!(ev.kind, TelemetryEvent::Heartbeat) {
+                if matches!(ev.kind, TelemetryEvent::Heartbeat { .. }) {
                     // sysid is stored by the receiver; just keep draining
                 }
             }
