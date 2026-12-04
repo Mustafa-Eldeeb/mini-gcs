@@ -24,8 +24,10 @@ and can replay that log without a vehicle.
 - Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise)
 - Artificial horizon (roll/pitch attitude indicator) with stale/unknown state
 - Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS`
-- Mission planning: left-click to add waypoints (default 50 m AGL), right-click to remove nearest
+- Mission planning: left-click to add waypoints at the chosen AGL altitude (1–500 m, default 50 m), right-click to remove nearest
+- Optional takeoff + RTL mission items (`Plan` form toggles) and configurable mission altitude
 - Mission upload: `MISSION_COUNT` → answer `MISSION_REQUEST_INT` with `MISSION_ITEM_INT` → `MISSION_ACK` (accepted / denied / failed / timeout)
+- **Start mission** after an accepted upload: `COMMAND_LONG` `MAV_CMD_MISSION_START` → `COMMAND_ACK`; live `MISSION_CURRENT` shows the active waypoint
 - Bounded UI channel with per-kind drop counters (never blocks the receiver)
 
 ## Requirements
@@ -143,11 +145,13 @@ cargo test                          # unit + loopback (SITL tests ignored)
 cargo test px4_sitl_round -- --ignored    # needs docker px4-sitl
 cargo test px4_sitl_arm -- --ignored
 cargo test px4_sitl_mission_upload -- --ignored
+cargo test px4_sitl_mission_start -- --ignored
 ```
 
 ## Known limitations
 
-- **Mission planning is basic:** fixed 50 m relative altitude, no per-waypoint edit, no takeoff/RTL items, no parameter editing.
+- **Mission planning is basic:** altitude is global (not per-waypoint), takeoff uses default params, no land/loiter items, no parameter editing.
+- **`MAV_CMD_MISSION_START` can return DENIED** when PX4 is not ready (not armed / not AUTO) — the UI surfaces the real `COMMAND_ACK`, never invents success.
 - **Single vehicle:** first heartbeat’s system id wins; no multi-vehicle list.
 - **Arm button needs a known vehicle sysid** (from a heartbeat) and `Connected` link.
 - **Replay is not a simulator:** it only re-drives the UI; no commands out.
