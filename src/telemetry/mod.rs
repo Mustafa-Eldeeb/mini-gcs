@@ -101,6 +101,35 @@ pub fn valid_gps(lat: f64, lon: f64) -> bool {
         && !(lat == 0.0 && lon == 0.0)
 }
 
+// Breadcrumb trail: keep a bounded path of recent fixes for the map.
+pub const BREADCRUMB_MAX: usize = 500;
+// Ignore fixes closer than this to the previous trail point (metres)
+pub const BREADCRUMB_MIN_SPACING_M: f64 = 2.0;
+
+// Approximate great-circle distance in metres (equirectangular; fine at drone scale).
+pub fn approx_distance_m(a_lat: f64, a_lon: f64, b_lat: f64, b_lon: f64) -> f64 {
+    const R: f64 = 6_371_000.0;
+    let d_lat = (b_lat - a_lat).to_radians();
+    let d_lon = (b_lon - a_lon).to_radians();
+    let mean_lat = ((a_lat + b_lat) * 0.5).to_radians();
+    let x = d_lon * mean_lat.cos();
+    (x * x + d_lat * d_lat).sqrt() * R
+}
+
+// Appends a breadcrumb when it is far enough from the previous one; always keeps
+// the trail bounded to BREADCRUMB_MAX points (oldest dropped first).
+pub fn push_breadcrumb(trail: &mut VecDeque<[f64; 2]>, lat: f64, lon: f64) {
+    if let Some(last) = trail.back()
+        && approx_distance_m(last[0], last[1], lat, lon) < BREADCRUMB_MIN_SPACING_M
+    {
+        return;
+    }
+    trail.push_back([lat, lon]);
+    while trail.len() > BREADCRUMB_MAX {
+        trail.pop_front();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum TelemetryEvent {
     // base_mode / custom_mode from HEARTBEAT; None = unknown (legacy unit-form logs)
@@ -898,5 +927,34 @@ mod tests {
         assert!(!valid_gps(0.0, -181.0));
         assert!(!valid_gps(f64::NAN, 0.0));
         assert!(!valid_gps(45.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn breadcrumb_spacing_and_cap() {
+        let mut trail = VecDeque::new();
+        // First point always accepted
+        push_breadcrumb(&mut trail, 47.0, 8.0);
+        assert_eq!(trail.len(), 1);
+        // ~0.1 m away: rejected
+        push_breadcrumb(&mut trail, 47.0, 8.000001);
+        assert_eq!(trail.len(), 1);
+        // ~100 m away: accepted
+        push_breadcrumb(&mut trail, 47.001, 8.0);
+        assert_eq!(trail.len(), 2);
+        // Cap at BREADCRUMB_MAX
+        for i in 0..BREADCRUMB_MAX + 10 {
+            push_breadcrumb(&mut trail, 47.0 + i as f64 * 0.001, 8.0);
+        }
+        assert_eq!(trail.len(), BREADCRUMB_MAX);
+        // Oldest points were dropped
+        assert!(trail.front().is_some_and(|p| p[0] > 47.001));
+    }
+
+    #[test]
+    fn approx_distance_sanity() {
+        // ~111.32 m per 0.001° latitude
+        let d = approx_distance_m(47.0, 8.0, 47.001, 8.0);
+        assert!((d - 111.2).abs() < 5.0, "expected ~111 m, got {d:.1}");
+        assert_eq!(approx_distance_m(47.0, 8.0, 47.0, 8.0), 0.0);
     }
 }

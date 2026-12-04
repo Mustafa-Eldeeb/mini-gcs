@@ -4,7 +4,7 @@ use crate::mavlink::{
 use crate::telemetry::{
     Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
     armed_from_base_mode, battery_remaining_pct, battery_voltage_v, flight_mode_from_custom_mode,
-    flight_mode_label, link_state, push_sample, stale_marker, valid_gps,
+    flight_mode_label, link_state, push_breadcrumb, push_sample, stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -29,6 +29,30 @@ fn draw_vehicle(painter: &egui::Painter, center: egui::Pos2, heading_deg: f32) {
         vec![nose, right, left],
         egui::Color32::RED,
         egui::Stroke::new(2.0, egui::Color32::WHITE),
+    ));
+}
+
+// Draws the breadcrumb trail as a polyline using the same geographic projector
+// as the vehicle marker so the path stays glued to the map under pan/zoom.
+fn draw_breadcrumb(
+    painter: &egui::Painter,
+    projector: &walkers::Projector,
+    trail: &VecDeque<[f64; 2]>,
+) {
+    if trail.len() < 2 {
+        return;
+    }
+    let points: Vec<egui::Pos2> = trail
+        .iter()
+        .map(|p| {
+            // trail stores [lat, lon]; lon_lat takes (lon, lat)
+            let v = projector.project(lon_lat(p[1], p[0]));
+            egui::Pos2::new(v.x, v.y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 144, 255)),
     ));
 }
 
@@ -63,6 +87,8 @@ pub struct GcsApp {
     map_memory: MapMemory,
     started: Instant,
     altitude: VecDeque<[f64; 2]>,
+    // Map trail of recent fixes [lat, lon], sampled by distance
+    breadcrumb: VecDeque<[f64; 2]>,
     rate_checked: Instant,
     rate_last_total: u64,
     msg_per_sec: f64,
@@ -98,6 +124,7 @@ impl GcsApp {
             map_memory: MapMemory::default(),
             started: Instant::now(),
             altitude: VecDeque::new(),
+            breadcrumb: VecDeque::new(),
             rate_checked: Instant::now(),
             rate_last_total: 0,
             msg_per_sec: 0.0,
@@ -156,6 +183,7 @@ impl GcsApp {
                         }
                         let time = self.started.elapsed().as_secs_f64();
                         push_sample(&mut self.altitude, time, alt_m);
+                        push_breadcrumb(&mut self.breadcrumb, lat, lon);
                     }
                 }
                 TelemetryEvent::Battery {
@@ -500,8 +528,10 @@ impl eframe::App for GcsApp {
             // marker stays at its geographical location even when the map is panned.
             let projector = walkers::Projector::new(map.rect, &self.map_memory, position);
             let screen_pos = projector.project(position);
+            let painter = ui.painter_at(map.rect);
+            draw_breadcrumb(&painter, &projector, &self.breadcrumb);
             draw_vehicle(
-                &ui.painter_at(map.rect),
+                &painter,
                 egui::Pos2::new(screen_pos.x, screen_pos.y),
                 t.yaw_deg,
             );
