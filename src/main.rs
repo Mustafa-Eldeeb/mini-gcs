@@ -344,6 +344,127 @@ mod tests {
         );
     }
 
+    // Uploads a 2-waypoint mission to PX4 SITL and waits for a real MISSION_ACK.
+    // Exercises MISSION_COUNT → MISSION_REQUEST_INT → MISSION_ITEM_INT → MISSION_ACK.
+    #[test]
+    #[ignore = "requires running docker container px4-sitl (--network host)"]
+    fn px4_sitl_mission_upload() {
+        use crate::mavlink::{
+            Waypoint, mission_count_message, mission_item_for_request, mission_result_from_ack,
+            send_message,
+        };
+
+        assert!(
+            container_running("px4-sitl"),
+            "start PX4 first: docker run -d --network host --name px4-sitl px4io/px4-sitl:latest"
+        );
+
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        let vehicle = Arc::new(telemetry::VehicleId::default());
+
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            Arc::clone(&vehicle),
+            "udpout:127.0.0.1:18570".to_string(),
+            None,
+        );
+        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+
+        // Wait for vehicle sysid
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while vehicle.load().is_none() && Instant::now() < deadline {
+            while rx.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sysid = vehicle
+            .load()
+            .expect("no vehicle heartbeat before mission test");
+        let target = u8::try_from(sysid).expect("sysid fits u8");
+        println!("PX4 sysid = {target}");
+
+        // Two waypoints near the SITL default home (Zurich area), 50 m AGL
+        let waypoints = [
+            Waypoint {
+                lat: 47.397742,
+                lon: 8.545594,
+                alt_m: 50.0,
+            },
+            Waypoint {
+                lat: 47.398200,
+                lon: 8.546000,
+                alt_m: 50.0,
+            },
+        ];
+
+        let count_msg = mission_count_message(u16::try_from(waypoints.len()).unwrap(), target);
+        send_message(&shared, &count_msg).expect("send MISSION_COUNT");
+        println!("sent MISSION_COUNT count={}", waypoints.len());
+
+        // Answer MISSION_REQUEST_INT until MISSION_ACK (or timeout)
+        let mut ack_result: Option<u8> = None;
+        let mut requests_seen: Vec<u16> = Vec::new();
+        let wait = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < wait && ack_result.is_none() {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => match ev.kind {
+                    TelemetryEvent::MissionRequest { seq } => {
+                        println!("MISSION_REQUEST_INT seq={seq}");
+                        requests_seen.push(seq);
+                        let Some(item) = mission_item_for_request(seq, &waypoints, target) else {
+                            panic!("vehicle requested out-of-range seq {seq}");
+                        };
+                        send_message(&shared, &item).expect("send MISSION_ITEM_INT");
+                        println!("sent MISSION_ITEM_INT seq={seq}");
+                    }
+                    TelemetryEvent::MissionAck { result } => {
+                        println!("MISSION_ACK result={result}");
+                        ack_result = Some(result);
+                    }
+                    _ => {}
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let Some(raw) = ack_result else {
+            panic!("no MISSION_ACK within 8 s (requests seen: {requests_seen:?})");
+        };
+        let mapped = mission_result_from_ack(raw);
+        println!("MISSION_ACK raw={raw} mapped={mapped:?}");
+        assert_eq!(
+            mapped,
+            crate::mavlink::MissionResult::Accepted,
+            "expected MAV_MISSION_ACCEPTED (0) from PX4, got raw={raw}"
+        );
+        // PX4 must have pulled both items in order (possibly with retries)
+        assert!(
+            requests_seen.contains(&0) && requests_seen.contains(&1),
+            "expected seq 0 and 1 requests, got {requests_seen:?}"
+        );
+
+        // Leave the vehicle with an empty mission (MISSION_COUNT count=0)
+        let clear = mission_count_message(0, target);
+        send_message(&shared, &clear).expect("send clear");
+        let wait = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => {
+                    if let TelemetryEvent::MissionAck { result } = ev.kind {
+                        println!("clear MISSION_ACK result={result}");
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
     // Records samples/flight-sample.jsonl (~30 s of live PX4 traffic) for the repo.
     #[test]
     #[ignore = "records samples/flight-sample.jsonl; needs docker px4-sitl"]
