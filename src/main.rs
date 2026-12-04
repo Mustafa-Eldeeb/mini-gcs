@@ -1,29 +1,51 @@
+mod logging;
 mod mavlink;
 mod telemetry;
 mod ui;
 
-use mavlink::{CHANNEL_CAPACITY, SharedConn, endpoint_from_args, spawn_receiver, spawn_sender};
+use logging::LogWriter;
+use mavlink::{CHANNEL_CAPACITY, CliArgs, SharedConn, parse_cli, spawn_receiver, spawn_sender};
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use telemetry::Stats;
 use ui::GcsApp;
 
 fn main() -> eframe::Result<()> {
+    let args = parse_cli(std::env::args());
+    let CliArgs { endpoint, replay } = args;
+
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let stats = Arc::new(Stats::default());
     let shared = Arc::new(SharedConn::default());
-    let endpoint = endpoint_from_args(std::env::args());
-    spawn_receiver(
-        tx.clone(),
-        Arc::clone(&stats),
-        Arc::clone(&shared),
-        endpoint,
-    );
-    spawn_sender(shared, tx, Arc::clone(&stats));
+
+    let replay_mode = replay.is_some();
+    if let Some(path) = replay {
+        // Replay: feed the UI from a log; no live link, no GCS heartbeat TX.
+        logging::spawn_replayer(path.into(), tx, Arc::clone(&stats));
+    } else {
+        // Live mode: log to logs/flight-<unix>.jsonl if the directory is writable.
+        let log = LogWriter::create_default(Path::new("logs")).ok();
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            endpoint,
+            log,
+        );
+        spawn_sender(shared, tx, Arc::clone(&stats));
+    }
 
     eframe::run_native(
         "Mini GCS",
         eframe::NativeOptions::default(),
-        Box::new(move |cc| Ok(Box::new(GcsApp::new(rx, stats, cc.egui_ctx.clone())))),
+        Box::new(move |cc| {
+            Ok(Box::new(GcsApp::new(
+                rx,
+                stats,
+                cc.egui_ctx.clone(),
+                replay_mode,
+            )))
+        }),
     )
 }
 
@@ -145,6 +167,7 @@ mod tests {
             Arc::clone(&stats),
             Arc::clone(&shared),
             "udpout:127.0.0.1:18570".to_string(),
+            None,
         );
         spawn_sender(shared, tx, Arc::clone(&stats));
 
@@ -226,5 +249,38 @@ mod tests {
             wait_for_healthy_link(&rx, Duration::from_secs(20)),
             "PX4 did not accept our GCS heartbeats after restart"
         );
+    }
+
+    // Records samples/flight-sample.jsonl (~30 s of live PX4 traffic) for the repo.
+    #[test]
+    #[ignore = "records samples/flight-sample.jsonl; needs docker px4-sitl"]
+    fn record_sample_log() {
+        assert!(container_running("px4-sitl"), "start PX4 first");
+
+        let path = std::path::Path::new("samples/flight-sample.jsonl");
+        let log = LogWriter::create_at(path).expect("create sample log");
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            "udpout:127.0.0.1:18570".to_string(),
+            Some(log),
+        );
+        spawn_sender(shared, tx, Arc::clone(&stats));
+
+        // Drain for ~30 s so the UI-side channel never fills and drops events
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            while rx.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Dropping the receiver threads' tx clone is not enough — writer lives in
+        // the receiver thread, which keeps running. We can't join it here; instead
+        // the writer flushes every second, so the file is already complete enough.
+        // Give one more flush window:
+        thread::sleep(Duration::from_secs(2));
     }
 }

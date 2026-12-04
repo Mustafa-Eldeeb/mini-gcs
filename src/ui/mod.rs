@@ -46,10 +46,17 @@ pub struct GcsApp {
     rate_checked: Instant,
     rate_last_total: u64,
     msg_per_sec: f64,
+    // True when events come from --replay instead of a live MAVLink link
+    replay: bool,
 }
 
 impl GcsApp {
-    pub fn new(rx: mpsc::Receiver<Event>, stats: Arc<Stats>, ctx: egui::Context) -> Self {
+    pub fn new(
+        rx: mpsc::Receiver<Event>,
+        stats: Arc<Stats>,
+        ctx: egui::Context,
+        replay: bool,
+    ) -> Self {
         Self {
             rx,
             stats,
@@ -65,6 +72,7 @@ impl GcsApp {
             rate_checked: Instant::now(),
             rate_last_total: 0,
             msg_per_sec: 0.0,
+            replay,
         }
     }
 
@@ -141,6 +149,9 @@ impl eframe::App for GcsApp {
             .default_size(260.0)
             .show(ui, |ui| {
                 ui.heading("Mini GCS");
+                if self.replay {
+                    ui.colored_label(egui::Color32::YELLOW, "REPLAY MODE");
+                }
 
                 match link_state(self.last_heartbeat, &self.transport, Instant::now()) {
                     LinkState::Waiting => {

@@ -1,3 +1,4 @@
+use crate::logging::LogWriter;
 use crate::telemetry::{
     Event, GCS_SYSTEM_ID, Stats, TelemetryEvent, TransportEvent, backoff_delay, parse,
 };
@@ -133,7 +134,19 @@ pub fn spawn_receiver(
     stats: Arc<Stats>,
     shared: Arc<SharedConn>,
     endpoint: String,
+    mut log: Option<LogWriter>,
 ) {
+    // Log every receiver-side event before handing it to the UI channel, so a
+    // full channel (dropped in forward) never loses the record from the file.
+    macro_rules! emit {
+        ($kind:expr) => {{
+            let kind = $kind;
+            if let Some(writer) = log.as_mut() {
+                writer.write(&kind);
+            }
+            forward(&tx, Event::now(kind), &stats)
+        }};
+    }
     thread::spawn(move || {
         let mut attempt: u32 = 0;
         loop {
@@ -142,16 +155,14 @@ pub fn spawn_receiver(
             } else {
                 TransportEvent::Reconnecting
             };
-            if !forward(&tx, Event::now(TelemetryEvent::Transport(phase)), &stats) {
+            if !emit!(TelemetryEvent::Transport(phase)) {
                 return;
             }
             match mavlink::connect::<MavMessage>(&endpoint) {
                 Err(e) => {
                     // Report through the same channel as telemetry, then back off and retry
-                    let event = Event::now(TelemetryEvent::Transport(TransportEvent::Failed(
-                        format!("{e:?}"),
-                    )));
-                    if !forward(&tx, event, &stats) {
+                    let event = TelemetryEvent::Transport(TransportEvent::Failed(format!("{e:?}")));
+                    if !emit!(event) {
                         return;
                     }
                     thread::sleep(backoff_delay(attempt));
@@ -162,11 +173,7 @@ pub fn spawn_receiver(
                     let conn = Arc::new(conn);
                     // Publish the connection so the sender thread can transmit on it
                     shared.install(Arc::clone(&conn));
-                    if !forward(
-                        &tx,
-                        Event::now(TelemetryEvent::Transport(TransportEvent::Up)),
-                        &stats,
-                    ) {
+                    if !emit!(TelemetryEvent::Transport(TransportEvent::Up)) {
                         return;
                     }
                     let mut recv_errors: u32 = 0;
@@ -178,16 +185,16 @@ pub fn spawn_receiver(
                                 let Some(kind) = parse(header.system_id, msg) else {
                                     continue;
                                 };
-                                if !forward(&tx, Event::now(kind), &stats) {
+                                if !emit!(kind) {
                                     return;
                                 }
                             }
                             Err(e) => {
                                 // Surface the error in the UI instead of only printing it
-                                let event = Event::now(TelemetryEvent::Transport(
-                                    TransportEvent::Failed(format!("recv error: {e:?}")),
+                                let event = TelemetryEvent::Transport(TransportEvent::Failed(
+                                    format!("recv error: {e:?}"),
                                 ));
-                                if !forward(&tx, event, &stats) {
+                                if !emit!(event) {
                                     return;
                                 }
                                 recv_errors += 1;
@@ -207,12 +214,34 @@ pub fn spawn_receiver(
     });
 }
 
-// MAVLink endpoint from the first CLI argument, or the usual listen-any address
-pub fn endpoint_from_args(args: impl IntoIterator<Item = String>) -> String {
-    args.into_iter()
-        .nth(1)
-        .filter(|a| !a.is_empty() && !a.starts_with('-'))
-        .unwrap_or_else(|| "udpin:0.0.0.0:14550".to_string())
+// Parsed command line: endpoint and optional --replay file
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliArgs {
+    pub endpoint: String,
+    pub replay: Option<String>,
+}
+
+// CLI: optional endpoint positional arg, optional --replay <file>.
+// Flags (tokens starting with '-') are never treated as endpoints.
+pub fn parse_cli(args: impl IntoIterator<Item = String>) -> CliArgs {
+    let mut endpoint: Option<String> = None;
+    let mut replay: Option<String> = None;
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--replay" {
+            replay = iter.next().filter(|v| !v.is_empty());
+        } else if let Some(file) = arg.strip_prefix("--replay=") {
+            if !file.is_empty() {
+                replay = Some(file.to_string());
+            }
+        } else if !arg.is_empty() && !arg.starts_with('-') && endpoint.is_none() {
+            endpoint = Some(arg);
+        }
+    }
+    CliArgs {
+        endpoint: endpoint.unwrap_or_else(|| "udpin:0.0.0.0:14550".to_string()),
+        replay,
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +250,11 @@ mod tests {
     use std::io::Cursor;
     use std::net::UdpSocket;
     use std::time::Instant;
+
+    // Kept as a thin wrapper so endpoint-focused tests read naturally
+    fn endpoint_from_args(args: impl IntoIterator<Item = String>) -> String {
+        parse_cli(args).endpoint
+    }
 
     #[test]
     fn per_kind_drop_counters_track_each_event_type() {
@@ -290,6 +324,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_cli_handles_replay_and_endpoint() {
+        assert_eq!(
+            parse_cli(["gcs".into()]),
+            CliArgs {
+                endpoint: "udpin:0.0.0.0:14550".into(),
+                replay: None
+            }
+        );
+        assert_eq!(
+            parse_cli(["gcs".into(), "udpout:1.2.3.4:1".into()]),
+            CliArgs {
+                endpoint: "udpout:1.2.3.4:1".into(),
+                replay: None
+            }
+        );
+        assert_eq!(
+            parse_cli([
+                "gcs".into(),
+                "--replay".into(),
+                "samples/flight-sample.jsonl".into()
+            ]),
+            CliArgs {
+                endpoint: "udpin:0.0.0.0:14550".into(),
+                replay: Some("samples/flight-sample.jsonl".into())
+            }
+        );
+        // Endpoint and replay together
+        assert_eq!(
+            parse_cli([
+                "gcs".into(),
+                "udpout:127.0.0.1:18570".into(),
+                "--replay".into(),
+                "a.jsonl".into()
+            ]),
+            CliArgs {
+                endpoint: "udpout:127.0.0.1:18570".into(),
+                replay: Some("a.jsonl".into())
+            }
+        );
+        // --replay= form
+        assert_eq!(
+            parse_cli(["gcs".into(), "--replay=b.jsonl".into()]),
+            CliArgs {
+                endpoint: "udpin:0.0.0.0:14550".into(),
+                replay: Some("b.jsonl".into())
+            }
+        );
+        // --replay with missing file value
+        assert_eq!(
+            parse_cli(["gcs".into(), "--replay".into()]),
+            CliArgs {
+                endpoint: "udpin:0.0.0.0:14550".into(),
+                replay: None
+            }
+        );
+    }
+
     // End-to-end loopback: a fake vehicle (as a stand-in for PX4 SITL) must
     // receive our GCS heartbeat, and its heartbeat must reach the UI channel.
     #[test]
@@ -313,6 +405,7 @@ mod tests {
             Arc::clone(&stats),
             Arc::clone(&shared),
             endpoint,
+            None,
         );
         spawn_sender(shared, tx, Arc::clone(&stats));
 

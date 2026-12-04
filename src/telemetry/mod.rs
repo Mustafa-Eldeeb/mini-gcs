@@ -1,4 +1,5 @@
 use mavlink::dialects::common::MavMessage;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -28,7 +29,7 @@ pub fn valid_gps(lat: f64, lon: f64) -> bool {
         && !(lat == 0.0 && lon == 0.0)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TelemetryEvent {
     Heartbeat,
     Attitude {
@@ -48,7 +49,7 @@ pub enum TelemetryEvent {
 }
 
 // What the receiver thread knows about the connection underneath the telemetry
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TransportEvent {
     // A connection attempt is in progress
     Connecting,
