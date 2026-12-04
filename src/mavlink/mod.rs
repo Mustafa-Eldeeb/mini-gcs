@@ -3,7 +3,7 @@ mod mission;
 
 pub use command::{ArmResult, ack_timed_out, arm_disarm_message, arm_result_from_ack};
 pub use mission::{
-    DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, WP_REMOVE_RADIUS_PX, Waypoint,
+    DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, PlannedItem, WP_REMOVE_RADIUS_PX, Waypoint,
     mission_count_message, mission_item_for_request, mission_result_from_ack,
     mission_start_message, mission_start_result_from_ack, mission_timed_out,
     nearest_waypoint_screen, plan_items,
@@ -11,7 +11,8 @@ pub use mission::{
 
 use crate::logging::LogWriter;
 use crate::telemetry::{
-    Event, GCS_SYSTEM_ID, Stats, TelemetryEvent, TransportEvent, VehicleId, backoff_delay, parse,
+    Event, GCS_SYSTEM_ID, SharedLatest, Stats, TelemetryEvent, TransportEvent, VehicleId,
+    backoff_delay, is_latest_value_kind, parse,
 };
 use mavlink::MavConnection;
 use mavlink::dialects::common::{
@@ -38,18 +39,46 @@ pub fn recv_error_is_transport_failure(e: &mavlink::error::MessageReadError) -> 
     !matches!(e, mavlink::error::MessageReadError::Parse(_))
 }
 
-// Sends without ever blocking: if the UI is behind and the channel is full, the event is
-// dropped and counted per kind. Returns false when the UI side is gone and the thread should stop.
-pub fn forward(tx: &mpsc::SyncSender<Event>, event: Event, stats: &Stats) -> bool {
-    match tx.try_send(event) {
-        Ok(()) => true,
-        Err(mpsc::TrySendError::Full(event)) => {
-            stats.count_drop(&event.kind);
-            true
+// Deliver an event to the UI.
+//
+// - Attitude / Position (~50 Hz combined on PX4): stored in SharedLatest only.
+//   The UI takes the newest sample each frame; overwriting is coalescing, not
+//   a network drop, so they never hit the bounded queue or Stats::dropped.
+// - Discrete events (Heartbeat, CommandAck, Mission*, Transport, TxError):
+//   try_send on the bounded channel so the receiver never blocks. On Full, a
+//   short retry absorbs a transient UI stall; if still full, count as dropped.
+// Returns false when the UI side is gone and the thread should stop.
+pub fn forward(
+    tx: &mpsc::SyncSender<Event>,
+    event: Event,
+    stats: &Stats,
+    latest: &SharedLatest,
+) -> bool {
+    if is_latest_value_kind(&event.kind) {
+        latest.store(event);
+        return true;
+    }
+    let mut event = event;
+    let mut attempts = 0;
+    loop {
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(e)) => {
+                attempts += 1;
+                if attempts > CRITICAL_SEND_RETRIES {
+                    stats.count_drop(&e.kind);
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(1));
+                event = e;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => false,
     }
 }
+
+// Retries × 1 ms for critical events when the queue is momentarily full.
+const CRITICAL_SEND_RETRIES: u32 = 20;
 
 // The live connection shared between the receiver and the sender thread. The
 // receiver installs a new connection on every (re)connect and clears it before
@@ -92,6 +121,7 @@ pub struct MavlinkSender {
     shared: Arc<SharedConn>,
     events: mpsc::SyncSender<Event>,
     stats: Arc<Stats>,
+    latest: Arc<SharedLatest>,
 }
 
 // Thin transport helper: send any message on the current connection (UI commands)
@@ -129,7 +159,7 @@ impl MavlinkSender {
             (Some(_), false) | (None, true) => {
                 let event = Event::now(TelemetryEvent::TxError(error.map(str::to_string)));
                 *had_error = error.is_some();
-                forward(&self.events, event, &self.stats)
+                forward(&self.events, event, &self.stats, &self.latest)
             }
             _ => true,
         }
@@ -137,12 +167,18 @@ impl MavlinkSender {
 }
 
 // Periodic GCS heartbeat transmission on its own thread
-pub fn spawn_sender(shared: Arc<SharedConn>, events: mpsc::SyncSender<Event>, stats: Arc<Stats>) {
+pub fn spawn_sender(
+    shared: Arc<SharedConn>,
+    events: mpsc::SyncSender<Event>,
+    stats: Arc<Stats>,
+    latest: Arc<SharedLatest>,
+) {
     thread::spawn(move || {
         let sender = MavlinkSender {
             shared,
             events,
             stats,
+            latest,
         };
         let mut had_error = false;
         loop {
@@ -170,6 +206,7 @@ pub fn spawn_receiver(
     vehicle: Arc<VehicleId>,
     endpoint: String,
     mut log: Option<LogWriter>,
+    latest: Arc<SharedLatest>,
 ) {
     // Log every receiver-side event before handing it to the UI channel, so a
     // full channel (dropped in forward) never loses the record from the file.
@@ -179,7 +216,7 @@ pub fn spawn_receiver(
             if let Some(writer) = log.as_mut() {
                 writer.write(&kind);
             }
-            forward(&tx, Event::now(kind), &stats)
+            forward(&tx, Event::now(kind), &stats, &latest)
         }};
     }
     thread::spawn(move || {
@@ -311,17 +348,21 @@ mod tests {
     }
 
     #[test]
-    fn per_kind_drop_counters_track_each_event_type() {
+    fn high_freq_events_coalesce_latest_instead_of_dropping() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let stats = Stats::default();
+        let latest = SharedLatest::default();
+        // Fill the queue with a discrete event nobody reads
         assert!(forward(
             &tx,
             Event::now(TelemetryEvent::Heartbeat {
                 base_mode: None,
                 custom_mode: None,
             }),
-            &stats
+            &stats,
+            &latest
         ));
+        // Attitude/Position go to SharedLatest even when the channel is full
         assert!(forward(
             &tx,
             Event::now(TelemetryEvent::Attitude {
@@ -329,7 +370,8 @@ mod tests {
                 pitch_deg: 0.0,
                 yaw_deg: 0.0
             }),
-            &stats
+            &stats,
+            &latest
         ));
         assert!(forward(
             &tx,
@@ -341,36 +383,59 @@ mod tests {
                 vy_mps: None,
                 vz_mps: None,
             }),
-            &stats
+            &stats,
+            &latest
         ));
-        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
-        assert_eq!(stats.dropped_attitude.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.dropped_position.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.dropped_heartbeat.load(Ordering::Relaxed), 0);
+        // Overwrite with newer samples — last write wins, still no drops
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Attitude {
+                roll_deg: 1.0,
+                pitch_deg: 2.0,
+                yaw_deg: 3.0
+            }),
+            &stats,
+            &latest
+        ));
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dropped_attitude.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dropped_position.load(Ordering::Relaxed), 0);
+        let att = latest.attitude().expect("attitude stored");
+        assert!(matches!(
+            att.kind,
+            TelemetryEvent::Attitude { roll_deg: 1.0, .. }
+        ));
+        assert!(latest.position().is_some());
+        // Discrete Heartbeat still rides the queue (and is not latest-value)
+        assert!(latest.attitude().is_some());
     }
 
     #[test]
-    fn full_channel_drops_instead_of_blocking() {
+    fn critical_full_channel_drops_after_retry_not_block() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let stats = Stats::default();
+        let latest = SharedLatest::default();
         assert!(forward(
             &tx,
             Event::now(TelemetryEvent::Heartbeat {
                 base_mode: None,
                 custom_mode: None,
             }),
-            &stats
+            &stats,
+            &latest
         ));
-        // The channel holds one event and nobody reads it, so this one must be dropped
+        // Channel holds one event and nobody reads: after retries, count as dropped
         assert!(forward(
             &tx,
             Event::now(TelemetryEvent::Heartbeat {
                 base_mode: None,
                 custom_mode: None,
             }),
-            &stats
+            &stats,
+            &latest
         ));
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped_heartbeat.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -383,7 +448,19 @@ mod tests {
                 base_mode: None,
                 custom_mode: None,
             }),
-            &Stats::default()
+            &Stats::default(),
+            &SharedLatest::default()
+        ));
+        // Latest-value kinds still succeed (UI gone is irrelevant for coalescing)
+        assert!(forward(
+            &tx,
+            Event::now(TelemetryEvent::Attitude {
+                roll_deg: 0.0,
+                pitch_deg: 0.0,
+                yaw_deg: 0.0
+            }),
+            &Stats::default(),
+            &SharedLatest::default()
         ));
     }
 
@@ -503,6 +580,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle_id = Arc::new(VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
         let endpoint = format!("udpout:127.0.0.1:{port}");
         spawn_receiver(
             tx.clone(),
@@ -511,8 +589,9 @@ mod tests {
             Arc::clone(&vehicle_id),
             endpoint,
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats));
+        spawn_sender(shared, tx, Arc::clone(&stats), latest);
 
         // 1) The vehicle must receive a well-formed GCS heartbeat from us
         let mut buf = [0u8; 512];
@@ -599,6 +678,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle_id = Arc::new(VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
@@ -606,8 +686,9 @@ mod tests {
             Arc::clone(&vehicle_id),
             format!("udpout:127.0.0.1:{port}"),
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats));
+        spawn_sender(shared, tx, Arc::clone(&stats), latest);
 
         let mut buf = [0u8; 512];
         let mut gcs_addr = None;

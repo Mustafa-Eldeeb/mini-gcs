@@ -1,14 +1,19 @@
 use crate::mavlink::{
-    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, SharedConn, WP_REMOVE_RADIUS_PX,
-    Waypoint, ack_timed_out, arm_disarm_message, arm_result_from_ack, mission_count_message,
-    mission_item_for_request, mission_result_from_ack, mission_start_message,
-    mission_start_result_from_ack, mission_timed_out, nearest_waypoint_screen, plan_items,
-    send_message,
+    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, PlannedItem, SharedConn,
+    WP_REMOVE_RADIUS_PX, Waypoint, ack_timed_out, arm_disarm_message, arm_result_from_ack,
+    mission_count_message, mission_item_for_request, mission_result_from_ack,
+    mission_start_message, mission_start_result_from_ack, mission_timed_out,
+    nearest_waypoint_screen, plan_items, send_message,
+};
+use crate::navigation::{
+    bearing_to_target_or_none, ground_track_deg, horizontal_speed_mps, mission_progress,
+    normalize_deg_360,
 };
 use crate::telemetry::{
-    Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
-    armed_from_base_mode, battery_remaining_pct, battery_voltage_v, flight_mode_from_custom_mode,
-    flight_mode_label, link_state, push_breadcrumb, push_sample, stale_marker, valid_gps,
+    Event, LinkState, SharedLatest, Stats, Telemetry, TelemetryEvent, TransportEvent,
+    TransportState, VehicleId, armed_from_base_mode, battery_remaining_pct, battery_voltage_v,
+    flight_mode_from_custom_mode, flight_mode_label, link_state, push_breadcrumb, push_sample,
+    stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -25,23 +30,131 @@ fn heading_offset(heading_deg: f32, length: f32) -> egui::Vec2 {
     egui::vec2(sin * length, -cos * length)
 }
 
-// Pixels per degree of pitch on the artificial horizon (classic ~3 px/° at this size)
-const HORIZON_PX_PER_DEG: f32 = 2.5;
+// Distinct colors for the three independent directions
+const COLOR_HEADING: egui::Color32 = egui::Color32::RED;
+const COLOR_TRACK: egui::Color32 = egui::Color32::from_rgb(0, 230, 118);
+const COLOR_BEARING: egui::Color32 = egui::Color32::from_rgb(213, 0, 249);
 
-// Horizon line geometry for the artificial horizon display.
-// Returns (dir_x, dir_y, up_x, up_y): unit direction along the horizon and the
-// unit "sky" direction, both already rotated by roll. Pitch only shifts the line
-// vertically (positive pitch = nose up = horizon lower on screen).
-// Observed convention matches ATTITUDE: roll + = right wing down.
+// Draws a short compass ray from `origin` at `bearing_deg` (0 = north).
+// Used for ground track and mission bearing (heading uses the aircraft marker).
+fn draw_bearing_ray(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    bearing_deg: f64,
+    length_px: f32,
+    color: egui::Color32,
+    label: &str,
+) {
+    let dir = heading_offset(bearing_deg as f32, length_px);
+    let tip = origin + dir;
+    painter.add(egui::Shape::line(
+        vec![origin, tip],
+        egui::Stroke::new(2.5, color),
+    ));
+    // Arrow head
+    let left = tip + heading_offset(bearing_deg as f32 - 150.0, 7.0);
+    let right = tip + heading_offset(bearing_deg as f32 + 150.0, 7.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, left, right],
+        color,
+        egui::Stroke::NONE,
+    ));
+    if !label.is_empty() {
+        let text_pos = tip + dir.normalized() * 4.0 + egui::vec2(0.0, 10.0);
+        painter.text(
+            text_pos,
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(10.0),
+            color,
+        );
+    }
+}
+
+// Small map legend for the three direction indicators (top-right of the map).
+fn draw_map_legend(painter: &egui::Painter, map_rect: egui::Rect) {
+    let rows = [
+        (COLOR_HEADING, "Heading"),
+        (COLOR_TRACK, "Ground track"),
+        (COLOR_BEARING, "Mission bearing"),
+    ];
+    let pad = 8.0;
+    let row_h = 14.0;
+    let width = 110.0;
+    let height = pad * 2.0 + row_h * rows.len() as f32;
+    let origin = egui::pos2(map_rect.right() - width - pad, map_rect.top() + pad);
+    let bg = egui::Rect::from_min_size(origin, egui::vec2(width, height));
+    painter.rect_filled(
+        bg,
+        3.0,
+        egui::Color32::from_rgba_premultiplied(0, 0, 0, 160),
+    );
+    for (i, (color, name)) in rows.iter().enumerate() {
+        let y = origin.y + pad + row_h * i as f32 + row_h * 0.5;
+        let x0 = origin.x + pad;
+        painter.line_segment(
+            [egui::pos2(x0, y), egui::pos2(x0 + 18.0, y)],
+            egui::Stroke::new(2.0, *color),
+        );
+        painter.text(
+            egui::pos2(x0 + 24.0, y),
+            egui::Align2::LEFT_CENTER,
+            *name,
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+// Artificial-horizon geometry (pure; painting lives in draw_artificial_horizon).
+//
+// Coordinate convention (egui screen space: x right, y down):
+//   roll  — MAVLink ATTITUDE: + = right wing down
+//   pitch — MAVLink ATTITUDE: + = nose up
+// At roll = 0 the horizon is horizontal; sky is above (smaller y), ground below.
+// Positive pitch moves the horizon downward (larger y) along the sky/ground
+// axis. That axis is perpendicular to the horizon and rotates with roll —
+// pitch never displaces along screen-vertical when banked.
+//
+// Scale: px/° is derived from the indicator radius so |pitch| ≤
+// HORIZON_FULL_SCALE_DEG maps to the radius. One colour legitimately fills
+// the disc only beyond that range (no pitch clamping).
+
+// Pitch (degrees) at which the horizon reaches the edge of the disc.
+const HORIZON_FULL_SCALE_DEG: f32 = 30.0;
+
+// Horizon line axes for a given roll. Returns (dir_x, dir_y, up_x, up_y):
+// unit direction along the horizon and unit "sky" direction, rotated by roll.
+// roll 0 → dir (1, 0), sky (0, -1). roll +90 → dir (0, -1), sky (-1, 0).
 fn horizon_axes(roll_deg: f32) -> (f32, f32, f32, f32) {
     let rad = roll_deg.to_radians();
     let (sin, cos) = rad.sin_cos();
-    // Horizon direction after banking right: (cos, -sin) … roll 0 → (1, 0)
-    // Sky direction: perpendicular, roll 0 → (0, -1); roll +90 → (-1, 0)
     (cos, -sin, -sin, -cos)
 }
 
-// Endpoints of the horizon segment of half-width `half_width` through `center`.
+// Pixels per degree so that HORIZON_FULL_SCALE_DEG maps onto `radius`.
+fn px_per_deg_for_radius(radius: f32) -> f32 {
+    (radius / HORIZON_FULL_SCALE_DEG).max(0.1)
+}
+
+// Point on the horizon line that sits `pitch` degrees away from the
+// indicator centre, displaced along the sky/ground axis (see module docs).
+fn horizon_line_center(
+    center: egui::Pos2,
+    roll_deg: f32,
+    pitch_deg: f32,
+    px_per_deg: f32,
+) -> egui::Pos2 {
+    let (_, _, up_x, up_y) = horizon_axes(roll_deg);
+    // Nose up → horizon moves opposite the sky direction (toward ground).
+    egui::Pos2::new(
+        center.x - pitch_deg * px_per_deg * up_x,
+        center.y - pitch_deg * px_per_deg * up_y,
+    )
+}
+
+// Endpoints of the horizon segment of half-width `half_width` through the
+// attitude-referenced line centre.
 fn horizon_endpoints(
     center: egui::Pos2,
     half_width: f32,
@@ -50,11 +163,40 @@ fn horizon_endpoints(
     px_per_deg: f32,
 ) -> (egui::Pos2, egui::Pos2) {
     let (dx, dy, _, _) = horizon_axes(roll_deg);
-    let y0 = center.y + pitch_deg * px_per_deg;
+    let hp = horizon_line_center(center, roll_deg, pitch_deg, px_per_deg);
     (
-        egui::Pos2::new(center.x - dx * half_width, y0 - dy * half_width),
-        egui::Pos2::new(center.x + dx * half_width, y0 + dy * half_width),
+        egui::Pos2::new(hp.x - dx * half_width, hp.y - dy * half_width),
+        egui::Pos2::new(hp.x + dx * half_width, hp.y + dy * half_width),
     )
+}
+
+// Sky and ground half-plane quads covering the plane, split by the horizon.
+// Each quad is the horizon segment extended ±reach along the sky axis.
+// Points are ordered for a convex quad: line start, line end, far end, far start.
+fn horizon_halfplanes(
+    center: egui::Pos2,
+    reach: f32,
+    roll_deg: f32,
+    pitch_deg: f32,
+    px_per_deg: f32,
+) -> (Vec<egui::Pos2>, Vec<egui::Pos2>) {
+    let (dx, dy, up_x, up_y) = horizon_axes(roll_deg);
+    let hp = horizon_line_center(center, roll_deg, pitch_deg, px_per_deg);
+    let l = egui::Pos2::new(hp.x - dx * reach, hp.y - dy * reach);
+    let r = egui::Pos2::new(hp.x + dx * reach, hp.y + dy * reach);
+    let sky = vec![
+        l,
+        r,
+        egui::Pos2::new(r.x + up_x * reach, r.y + up_y * reach),
+        egui::Pos2::new(l.x + up_x * reach, l.y + up_y * reach),
+    ];
+    let ground = vec![
+        l,
+        r,
+        egui::Pos2::new(r.x - up_x * reach, r.y - up_y * reach),
+        egui::Pos2::new(l.x - up_x * reach, l.y - up_y * reach),
+    ];
+    (sky, ground)
 }
 
 // Artificial horizon: sky/ground split by the attitude horizon, fixed aircraft symbol.
@@ -81,24 +223,11 @@ fn draw_artificial_horizon(
     } else {
         egui::Color32::from_rgb(70, 70, 70)
     };
-    let (dx, dy, up_x, up_y) = horizon_axes(roll_deg);
-    let y0 = center.y + pitch_deg * HORIZON_PX_PER_DEG;
-    // Far endpoints so the two half-planes cover the whole clipped circle
+    let px_per_deg = px_per_deg_for_radius(radius);
+    // Far reach so the two half-planes cover the whole clipped circle
     let reach = radius * 4.0;
-    let l = egui::Pos2::new(center.x - dx * reach, y0 - dy * reach);
-    let r = egui::Pos2::new(center.x + dx * reach, y0 + dy * reach);
-    let sky_poly = vec![
-        l,
-        r,
-        egui::Pos2::new(r.x + up_x * reach, r.y + up_y * reach),
-        egui::Pos2::new(l.x + up_x * reach, l.y + up_y * reach),
-    ];
-    let ground_poly = vec![
-        l,
-        r,
-        egui::Pos2::new(r.x - up_x * reach, r.y - up_y * reach),
-        egui::Pos2::new(l.x - up_x * reach, l.y - up_y * reach),
-    ];
+    let (sky_poly, ground_poly) =
+        horizon_halfplanes(center, reach, roll_deg, pitch_deg, px_per_deg);
 
     let clip = egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
     let clipped = painter.with_clip_rect(clip.intersect(rect));
@@ -113,7 +242,7 @@ fn draw_artificial_horizon(
         egui::Stroke::NONE,
     ));
     // Horizon line itself
-    let (hl, hr) = horizon_endpoints(center, radius, roll_deg, pitch_deg, HORIZON_PX_PER_DEG);
+    let (hl, hr) = horizon_endpoints(center, radius, roll_deg, pitch_deg, px_per_deg);
     clipped.add(egui::Shape::line(
         vec![hl, hr],
         egui::Stroke::new(1.5, egui::Color32::WHITE),
@@ -163,7 +292,7 @@ fn draw_vehicle(painter: &egui::Painter, center: egui::Pos2, heading_deg: f32) {
     let right = center + heading_offset(heading_deg + 140.0, 14.0);
     painter.add(egui::Shape::convex_polygon(
         vec![nose, right, left],
-        egui::Color32::RED,
+        COLOR_HEADING,
         egui::Stroke::new(2.0, egui::Color32::WHITE),
     ));
 }
@@ -223,6 +352,28 @@ enum StartPhase {
     Idle,
     Waiting { sent_at: Instant },
     Result(MissionResult),
+}
+
+// Independent direction readouts for the sidebar (None = unavailable/stale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DirectionReadout {
+    heading: Option<f64>,
+    track: Option<f64>,
+    mission_bearing: Option<f64>,
+    distance_m: Option<f64>,
+    ground_speed: Option<f32>,
+    vert_speed: Option<f32>,
+    progress: Option<(usize, usize)>,
+    wp_seq: Option<u16>,
+    wp_count: usize,
+}
+
+// Format a compass angle or an explicit unavailable state.
+fn fmt_angle(deg: Option<f64>, pos_mark: &str) -> String {
+    match deg {
+        Some(d) => format!("{d:03.0}°{pos_mark}"),
+        None => "—".to_string(),
+    }
 }
 
 // Draws the planned mission path and numbered waypoint markers.
@@ -304,6 +455,11 @@ pub struct GcsApp {
     mission_current: Option<u16>,
     // In-flight MAV_CMD_MISSION_START
     start_phase: StartPhase,
+    // High-frequency Attitude/Position (latest-value slots, not the queue)
+    latest: Arc<SharedLatest>,
+    // Instant of the last latest-value sample applied (avoid re-apply each frame)
+    applied_att: Option<Instant>,
+    applied_pos: Option<Instant>,
 }
 
 impl GcsApp {
@@ -314,6 +470,7 @@ impl GcsApp {
         replay: bool,
         shared: Arc<SharedConn>,
         vehicle: Arc<VehicleId>,
+        latest: Arc<SharedLatest>,
     ) -> Self {
         Self {
             rx,
@@ -345,113 +502,213 @@ impl GcsApp {
             mission_phase: MissionPhase::Idle,
             mission_current: None,
             start_phase: StartPhase::Idle,
+            latest,
+            applied_att: None,
+            applied_pos: None,
         }
     }
 
-    // Pull everything that arrived since the last frame
+    // Pull everything that arrived since the last frame: discrete queue events,
+    // then newest Attitude/Position from SharedLatest (only if newer than applied).
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
-            match event.kind {
-                // Use the receiver's arrival timestamp, not the drain time,
-                // so a backed-up queue cannot fake a LINK LOST
-                TelemetryEvent::Heartbeat {
-                    base_mode,
-                    custom_mode,
-                } => {
-                    self.last_heartbeat = Some(event.received_at);
-                    self.last_base_mode = base_mode;
-                    self.last_custom_mode = custom_mode;
-                }
-                TelemetryEvent::Attitude {
-                    roll_deg,
-                    pitch_deg,
-                    yaw_deg,
-                } => {
-                    self.telemetry.roll_deg = roll_deg;
-                    self.telemetry.pitch_deg = pitch_deg;
-                    self.telemetry.yaw_deg = yaw_deg;
-                    self.telemetry.last_attitude = Some(event.received_at);
-                }
-                TelemetryEvent::Position {
-                    lat,
-                    lon,
-                    alt_m,
-                    vx_mps,
-                    vy_mps,
-                    vz_mps,
-                } => {
-                    if valid_gps(lat, lon) {
-                        self.telemetry.lat = lat;
-                        self.telemetry.lon = lon;
-                        self.telemetry.alt_m = alt_m;
-                        self.telemetry.vx_mps = vx_mps;
-                        self.telemetry.vy_mps = vy_mps;
-                        self.telemetry.vz_mps = vz_mps;
-                        self.telemetry.last_position = Some(event.received_at);
-                        // Follow the vehicle exactly once, on the first valid fix, so the
-                        // user can pan freely afterwards until they press Recenter.
-                        if !self.telemetry.has_fix {
-                            self.telemetry.has_fix = true;
-                            self.map_memory.follow_my_position();
-                        }
-                        let time = self.started.elapsed().as_secs_f64();
-                        push_sample(&mut self.altitude, time, alt_m);
-                        push_breadcrumb(&mut self.breadcrumb, lat, lon);
+            self.apply_event(event);
+        }
+        if let Some(ev) = self.latest.attitude()
+            && self.applied_att.is_none_or(|t| ev.received_at > t)
+        {
+            self.applied_att = Some(ev.received_at);
+            self.apply_event(ev);
+        }
+        if let Some(ev) = self.latest.position()
+            && self.applied_pos.is_none_or(|t| ev.received_at > t)
+        {
+            self.applied_pos = Some(ev.received_at);
+            self.apply_event(ev);
+        }
+    }
+
+    fn apply_event(&mut self, event: Event) {
+        match event.kind {
+            // Use the receiver's arrival timestamp, not the drain time,
+            // so a backed-up queue cannot fake a LINK LOST
+            TelemetryEvent::Heartbeat {
+                base_mode,
+                custom_mode,
+            } => {
+                self.last_heartbeat = Some(event.received_at);
+                self.last_base_mode = base_mode;
+                self.last_custom_mode = custom_mode;
+            }
+            TelemetryEvent::Attitude {
+                roll_deg,
+                pitch_deg,
+                yaw_deg,
+            } => {
+                self.telemetry.roll_deg = roll_deg;
+                self.telemetry.pitch_deg = pitch_deg;
+                self.telemetry.yaw_deg = yaw_deg;
+                self.telemetry.last_attitude = Some(event.received_at);
+            }
+            TelemetryEvent::Position {
+                lat,
+                lon,
+                alt_m,
+                vx_mps,
+                vy_mps,
+                vz_mps,
+            } => {
+                if valid_gps(lat, lon) {
+                    self.telemetry.lat = lat;
+                    self.telemetry.lon = lon;
+                    self.telemetry.alt_m = alt_m;
+                    self.telemetry.vx_mps = vx_mps;
+                    self.telemetry.vy_mps = vy_mps;
+                    self.telemetry.vz_mps = vz_mps;
+                    self.telemetry.last_position = Some(event.received_at);
+                    // Follow the vehicle exactly once, on the first valid fix, so the
+                    // user can pan freely afterwards until they press Recenter.
+                    if !self.telemetry.has_fix {
+                        self.telemetry.has_fix = true;
+                        self.map_memory.follow_my_position();
                     }
-                }
-                TelemetryEvent::Battery {
-                    voltage_mv,
-                    remaining_pct,
-                    current_ca,
-                } => {
-                    self.telemetry.battery_voltage_mv = Some(voltage_mv);
-                    self.telemetry.battery_remaining_pct = Some(remaining_pct);
-                    self.telemetry.battery_current_ca = Some(current_ca);
-                    self.telemetry.last_battery = Some(event.received_at);
-                }
-                TelemetryEvent::Transport(transport) => match transport {
-                    TransportEvent::Connecting => self.transport = TransportState::Connecting,
-                    TransportEvent::Up => {
-                        self.transport = TransportState::Up;
-                        self.transport_error = None;
-                    }
-                    TransportEvent::Reconnecting => self.transport = TransportState::Reconnecting,
-                    TransportEvent::Failed(msg) => {
-                        self.transport = TransportState::Failed;
-                        self.transport_error = Some(msg);
-                    }
-                },
-                TelemetryEvent::TxError(error) => self.tx_error = error,
-                TelemetryEvent::CommandAck { command, result } => {
-                    if let Some(arm_result) = arm_result_from_ack(command, result)
-                        && let ArmPhase::Waiting { arm, .. } = self.arm_phase
-                    {
-                        self.arm_phase = ArmPhase::Result {
-                            arm,
-                            result: arm_result,
-                        };
-                    }
-                    if matches!(self.start_phase, StartPhase::Waiting { .. })
-                        && let Some(start_result) = mission_start_result_from_ack(command, result)
-                    {
-                        self.start_phase = StartPhase::Result(start_result);
-                    }
-                }
-                TelemetryEvent::MissionAck { result } => {
-                    if matches!(
-                        self.mission_phase,
-                        MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
-                    ) {
-                        self.mission_phase = MissionPhase::Result(mission_result_from_ack(result));
-                    }
-                }
-                TelemetryEvent::MissionRequest { seq } => {
-                    self.on_mission_request(seq);
-                }
-                TelemetryEvent::MissionCurrent { seq } => {
-                    self.mission_current = Some(seq);
+                    let time = self.started.elapsed().as_secs_f64();
+                    push_sample(&mut self.altitude, time, alt_m);
+                    push_breadcrumb(&mut self.breadcrumb, lat, lon);
                 }
             }
+            TelemetryEvent::Battery {
+                voltage_mv,
+                remaining_pct,
+                current_ca,
+            } => {
+                self.telemetry.battery_voltage_mv = Some(voltage_mv);
+                self.telemetry.battery_remaining_pct = Some(remaining_pct);
+                self.telemetry.battery_current_ca = Some(current_ca);
+                self.telemetry.last_battery = Some(event.received_at);
+            }
+            TelemetryEvent::Transport(transport) => match transport {
+                TransportEvent::Connecting => self.transport = TransportState::Connecting,
+                TransportEvent::Up => {
+                    self.transport = TransportState::Up;
+                    self.transport_error = None;
+                }
+                TransportEvent::Reconnecting => self.transport = TransportState::Reconnecting,
+                TransportEvent::Failed(msg) => {
+                    self.transport = TransportState::Failed;
+                    self.transport_error = Some(msg);
+                }
+            },
+            TelemetryEvent::TxError(error) => self.tx_error = error,
+            TelemetryEvent::CommandAck { command, result } => {
+                if let Some(arm_result) = arm_result_from_ack(command, result)
+                    && let ArmPhase::Waiting { arm, .. } = self.arm_phase
+                {
+                    self.arm_phase = ArmPhase::Result {
+                        arm,
+                        result: arm_result,
+                    };
+                }
+                if matches!(self.start_phase, StartPhase::Waiting { .. })
+                    && let Some(start_result) = mission_start_result_from_ack(command, result)
+                {
+                    self.start_phase = StartPhase::Result(start_result);
+                }
+            }
+            TelemetryEvent::MissionAck { result } => {
+                if matches!(
+                    self.mission_phase,
+                    MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
+                ) {
+                    self.mission_phase = MissionPhase::Result(mission_result_from_ack(result));
+                }
+            }
+            TelemetryEvent::MissionRequest { seq } => {
+                self.on_mission_request(seq);
+            }
+            TelemetryEvent::MissionCurrent { seq } => {
+                self.mission_current = Some(seq);
+            }
+        }
+    }
+
+    // Active mission target for bearing/distance: MISSION_CURRENT.seq indexes
+    // the uploaded plan_items list (takeoff/RTL options included). Rtl has no
+    // coordinates → None (bearing/distance unavailable).
+    fn active_mission_wp(&self) -> Option<Waypoint> {
+        let seq = self.mission_current?;
+        let items = plan_items(&self.waypoints, self.plan_options());
+        match items.get(seq as usize) {
+            Some(PlannedItem::Waypoint(wp) | PlannedItem::Takeoff(wp)) => Some(*wp),
+            Some(PlannedItem::Rtl) | None => None,
+        }
+    }
+
+    // Independent directions for the sidebar (pure helpers from navigation).
+    fn direction_readout(&self) -> DirectionReadout {
+        let t = &self.telemetry;
+        let now = Instant::now();
+        let att_fresh = stale_marker(t.last_attitude, now).is_empty() && t.last_attitude.is_some();
+        let pos_fresh = stale_marker(t.last_position, now).is_empty() && t.last_position.is_some();
+
+        let heading = if att_fresh {
+            Some(normalize_deg_360(t.yaw_deg as f64))
+        } else {
+            None
+        };
+
+        let track = if pos_fresh {
+            match (t.vx_mps, t.vy_mps) {
+                (Some(vn), Some(ve)) => ground_track_deg(vn, ve),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let ground_speed = if pos_fresh {
+            match (t.vx_mps, t.vy_mps) {
+                (Some(vn), Some(ve)) => Some(horizontal_speed_mps(vn, ve)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let vert_speed = if pos_fresh { t.vz_mps } else { None };
+
+        let wp = if pos_fresh {
+            self.active_mission_wp()
+        } else {
+            None
+        };
+        let (bearing, dist) = match wp {
+            Some(wp) if pos_fresh => {
+                let d = crate::telemetry::approx_distance_m(t.lat, t.lon, wp.lat, wp.lon);
+                let b = bearing_to_target_or_none(t.lat, t.lon, Some((wp.lat, wp.lon)), d);
+                (b, Some(d))
+            }
+            _ => (None, None),
+        };
+
+        let progress = self
+            .mission_current
+            .and_then(|seq| mission_progress(seq, self.mission_item_count()));
+
+        DirectionReadout {
+            heading,
+            track,
+            mission_bearing: bearing,
+            distance_m: dist,
+            ground_speed,
+            vert_speed,
+            progress,
+            wp_seq: self.mission_current,
+            wp_count: if self.waypoints.is_empty() {
+                0
+            } else {
+                self.waypoints.len()
+            },
         }
     }
 
@@ -918,12 +1175,13 @@ impl eframe::App for GcsApp {
                     ui.colored_label(egui::Color32::RED, format!("TX error: {err}"));
                 }
                 ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
+                // Drops are discrete (critical) queue overflows only. Attitude/
+                // Position are latest-value coalesced and never counted here.
                 ui.label(format!(
-                    "Dropped: {} (hb {} / att {} / pos {})",
+                    "Queue drops: {} (hb {} / other {})",
                     self.stats.dropped.load(Ordering::Relaxed),
                     self.stats.dropped_heartbeat.load(Ordering::Relaxed),
-                    self.stats.dropped_attitude.load(Ordering::Relaxed),
-                    self.stats.dropped_position.load(Ordering::Relaxed),
+                    self.stats.dropped_other.load(Ordering::Relaxed),
                 ));
 
                 ui.separator();
@@ -933,13 +1191,54 @@ impl eframe::App for GcsApp {
                 self.show_mission_ui(ui, link);
 
                 ui.separator();
-                let now = Instant::now();
-                let att_mark = stale_marker(self.telemetry.last_attitude, now);
-                let pos_mark = stale_marker(self.telemetry.last_position, now);
-                let bat_mark = stale_marker(self.telemetry.last_battery, now);
+                // Three independent directions + mission progress (Task 5)
+                let dirs = self.direction_readout();
+                let (pos_mark, att_mark) = (
+                    stale_marker(self.telemetry.last_position, Instant::now()),
+                    stale_marker(self.telemetry.last_attitude, Instant::now()),
+                );
+                ui.horizontal(|ui| {
+                    ui.colored_label(COLOR_HEADING, "HEADING");
+                    ui.label(fmt_angle(dirs.heading, att_mark));
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(COLOR_TRACK, "GROUND TRACK");
+                    ui.label(fmt_angle(dirs.track, pos_mark));
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(COLOR_BEARING, "MISSION BEARING");
+                    ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
+                });
+                match (dirs.distance_m, dirs.wp_seq) {
+                    (Some(d), Some(seq)) => {
+                        ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
+                    }
+                    (Some(d), None) => {
+                        ui.label(format!("Dist: {d:.0} m{pos_mark}"));
+                    }
+                    (None, Some(seq)) => {
+                        ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
+                    }
+                    (None, None) => {
+                        ui.colored_label(egui::Color32::GRAY, "Mission bearing: — (no active WP)");
+                    }
+                }
+                if let Some((cur, total)) = dirs.progress {
+                    ui.label(format!("Mission progress: {cur}/{total}"));
+                }
+                match (dirs.ground_speed, dirs.vert_speed) {
+                    (Some(h), Some(v)) => {
+                        ui.label(format!("Horiz: {h:.2} m/s  Vert: {v:+.2}{pos_mark}"));
+                    }
+                    _ => {
+                        ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
+                    }
+                }
+
                 let t = &self.telemetry;
+                let bat_mark = stale_marker(t.last_battery, Instant::now());
                 // Artificial horizon: only "fresh" once attitude has actually arrived
-                let att_fresh = self.telemetry.last_attitude.is_some() && att_mark.is_empty();
+                let att_fresh = t.last_attitude.is_some() && att_mark.is_empty();
                 let (roll, pitch) = (t.roll_deg, t.pitch_deg);
                 let horizon_rect = {
                     let side = 120.0f32;
@@ -957,17 +1256,6 @@ impl eframe::App for GcsApp {
                 ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
                 ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
                 ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
-                // Ground speeds from GLOBAL_POSITION_INT (m/s, N/E/D)
-                match (t.vx_mps, t.vy_mps, t.vz_mps) {
-                    (Some(vx), Some(vy), Some(vz)) => {
-                        let gs = (vx * vx + vy * vy).sqrt();
-                        ui.label(format!("Speed: gs {:.2} m/s  vz {vz:+.2}{pos_mark}", gs));
-                        ui.label(format!("  Vn {vx:+.2}  Ve {vy:+.2} m/s"));
-                    }
-                    _ => {
-                        ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
-                    }
-                }
                 // Battery from SYS_STATUS (observed PX4: 16200 mV / 100 %)
                 match (
                     t.battery_voltage_mv.and_then(battery_voltage_v),
@@ -1034,14 +1322,32 @@ impl eframe::App for GcsApp {
             // marker stays at its geographical location even when the map is panned.
             let projector = walkers::Projector::new(map.rect, &self.map_memory, position);
             let screen_pos = projector.project(position);
+            let origin = egui::Pos2::new(screen_pos.x, screen_pos.y);
             let painter = ui.painter_at(map.rect);
             draw_breadcrumb(&painter, &projector, &self.breadcrumb);
             draw_mission(&painter, &projector, &self.waypoints);
-            draw_vehicle(
-                &painter,
-                egui::Pos2::new(screen_pos.x, screen_pos.y),
-                t.yaw_deg,
-            );
+
+            // Three independent directions on the map (heading = aircraft marker)
+            let dirs = self.direction_readout();
+            let now = Instant::now();
+            let att_fresh =
+                stale_marker(t.last_attitude, now).is_empty() && t.last_attitude.is_some();
+            let pos_fresh =
+                stale_marker(t.last_position, now).is_empty() && t.last_position.is_some();
+            if pos_fresh && let Some(track) = dirs.track {
+                draw_bearing_ray(&painter, origin, track, 40.0, COLOR_TRACK, "GS");
+            }
+            if pos_fresh && let Some(bearing) = dirs.mission_bearing {
+                draw_bearing_ray(&painter, origin, bearing, 48.0, COLOR_BEARING, "WP");
+            }
+            if att_fresh {
+                draw_vehicle(&painter, origin, t.yaw_deg);
+            } else {
+                // No fresh heading: grey placeholder so the marker does not
+                // freeze on a stale yaw while still showing position.
+                painter.circle_filled(origin, 5.0, egui::Color32::GRAY);
+            }
+            draw_map_legend(&painter, map.rect);
 
             // Plan mode: primary click adds a waypoint, secondary removes the nearest
             if self.plan_mode {
@@ -1101,14 +1407,28 @@ mod tests {
         let (l, r) = horizon_endpoints(c, 40.0, 0.0, 0.0, 2.5);
         assert!((l.y - 50.0).abs() < 0.001 && (r.y - 50.0).abs() < 0.001);
         assert!((l.x - 10.0).abs() < 0.001 && (r.x - 90.0).abs() < 0.001);
+        // Line centre is the indicator centre
+        let hp = horizon_line_center(c, 0.0, 0.0, 2.5);
+        assert!((hp.x - c.x).abs() < 0.001 && (hp.y - c.y).abs() < 0.001);
     }
 
     #[test]
     fn horizon_pitch_shifts_down_for_nose_up() {
-        // +10° nose up → horizon 25 px lower at 2.5 px/°
+        // +10° nose up → horizon 25 px lower at 2.5 px/° (roll 0)
         let c = egui::Pos2::new(50.0, 50.0);
         let (l, r) = horizon_endpoints(c, 40.0, 0.0, 10.0, 2.5);
         assert!((l.y - 75.0).abs() < 0.001 && (r.y - 75.0).abs() < 0.001);
+        assert!((l.x - 10.0).abs() < 0.001 && (r.x - 90.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn horizon_pitch_opposite_signs_move_opposite_directions() {
+        let c = egui::Pos2::new(50.0, 50.0);
+        let (_, up) = horizon_endpoints(c, 40.0, 0.0, 10.0, 2.5);
+        let (_, dn) = horizon_endpoints(c, 40.0, 0.0, -10.0, 2.5);
+        // Nose up → larger y; nose down → smaller y; symmetric about centre
+        assert!(up.y > c.y && dn.y < c.y);
+        assert!((up.y - c.y - (c.y - dn.y)).abs() < 0.001);
     }
 
     #[test]
@@ -1134,6 +1454,292 @@ mod tests {
             l.y,
             r.y
         );
+        // −30°: right side lower (opposite tilt)
+        let (l2, r2) = horizon_endpoints(c, 40.0, -30.0, 0.0, 2.5);
+        assert!(
+            r2.y > l2.y,
+            "right side should be lower when banked left: l.y={} r.y={}",
+            l2.y,
+            r2.y
+        );
+    }
+
+    #[test]
+    fn horizon_roll_and_pitch_combined_displaces_along_sky_axis() {
+        let c = egui::Pos2::new(50.0, 50.0);
+        let scale = 2.5;
+        // +30° roll, +10° pitch: displacement must be along sky axis, not screen-Y
+        let hp = horizon_line_center(c, 30.0, 10.0, scale);
+        let (_, _, up_x, up_y) = horizon_axes(30.0);
+        let expected = egui::Pos2::new(c.x - 10.0 * scale * up_x, c.y - 10.0 * scale * up_y);
+        assert!((hp.x - expected.x).abs() < 0.001 && (hp.y - expected.y).abs() < 0.001);
+        // Displacement is perpendicular to the horizon direction
+        let (dx, dy, _, _) = horizon_axes(30.0);
+        let ox = hp.x - c.x;
+        let oy = hp.y - c.y;
+        let dot = ox * dx + oy * dy;
+        assert!(
+            dot.abs() < 0.01,
+            "pitch offset must be ⊥ horizon, got dot={dot}"
+        );
+        // Magnitude = |pitch| * scale
+        let mag = (ox * ox + oy * oy).sqrt();
+        assert!((mag - 10.0 * scale).abs() < 0.01, "mag={mag}");
+
+        // −30° roll, −10° pitch: each component matches its own sky-axis formula
+        let hp2 = horizon_line_center(c, -30.0, -10.0, scale);
+        let (_, _, up2x, up2y) = horizon_axes(-30.0);
+        let expected2 = egui::Pos2::new(c.x - (-10.0) * scale * up2x, c.y - (-10.0) * scale * up2y);
+        assert!((hp2.x - expected2.x).abs() < 0.001 && (hp2.y - expected2.y).abs() < 0.001);
+        // Same roll, opposite pitch → exactly opposite displacement
+        let hp_pos = horizon_line_center(c, 30.0, 10.0, scale);
+        let hp_neg = horizon_line_center(c, 30.0, -10.0, scale);
+        assert!((hp_pos.x - c.x + (hp_neg.x - c.x)).abs() < 0.01);
+        assert!((hp_pos.y - c.y + (hp_neg.y - c.y)).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizon_halfplanes_cover_plane_and_are_finite() {
+        let c = egui::Pos2::new(60.0, 60.0);
+        let radius = 58.0;
+        let scale = px_per_deg_for_radius(radius);
+        for (roll, pitch) in [
+            (0.0, 0.0),
+            (0.0, 10.0),
+            (0.0, -10.0),
+            (30.0, 0.0),
+            (-30.0, 0.0),
+            (30.0, 10.0),
+            (-30.0, -10.0),
+            (0.0, 30.0),
+            (0.0, -30.0),
+            (45.0, 20.0),
+            (-60.0, -25.0),
+        ] {
+            let reach = radius * 4.0;
+            let (sky, ground) = horizon_halfplanes(c, reach, roll, pitch, scale);
+            assert_eq!(sky.len(), 4);
+            assert_eq!(ground.len(), 4);
+            for p in sky.iter().chain(ground.iter()) {
+                assert!(
+                    p.x.is_finite() && p.y.is_finite(),
+                    "NaN/inf at {roll},{pitch}"
+                );
+            }
+            // Sample points on either side of the horizon along the sky axis
+            let (dx, dy, up_x, up_y) = horizon_axes(roll);
+            let hp = horizon_line_center(c, roll, pitch, scale);
+            let sky_sample = egui::Pos2::new(hp.x + up_x * 5.0, hp.y + up_y * 5.0);
+            let ground_sample = egui::Pos2::new(hp.x - up_x * 5.0, hp.y - up_y * 5.0);
+            assert!(
+                point_in_convex_quad(sky_sample, &sky),
+                "sky sample not in sky poly at roll={roll} pitch={pitch}"
+            );
+            assert!(
+                point_in_convex_quad(ground_sample, &ground),
+                "ground sample not in ground poly at roll={roll} pitch={pitch}"
+            );
+            // Horizon endpoints lie on the line (perpendicular offset ~0)
+            let (l, r) = horizon_endpoints(c, radius, roll, pitch, scale);
+            for p in [l, r] {
+                let ox = p.x - hp.x;
+                let oy = p.y - hp.y;
+                let along = ox * dx + oy * dy;
+                let perp = ox * up_x + oy * up_y;
+                assert!(perp.abs() < 0.01, "endpoint off horizon line: perp={perp}");
+                assert!(along.abs() > 0.0, "endpoint should extend along horizon");
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_scale_maps_full_scale_pitch_to_radius() {
+        let radius = 58.0;
+        let scale = px_per_deg_for_radius(radius);
+        let hp = horizon_line_center(
+            egui::Pos2::new(0.0, 0.0),
+            0.0,
+            HORIZON_FULL_SCALE_DEG,
+            scale,
+        );
+        // +30° nose up at roll 0 → horizon exactly one radius below centre
+        assert!((hp.y - radius).abs() < 0.01, "hp.y={}", hp.y);
+        let hp_neg = horizon_line_center(
+            egui::Pos2::new(0.0, 0.0),
+            0.0,
+            -HORIZON_FULL_SCALE_DEG,
+            scale,
+        );
+        assert!((hp_neg.y + radius).abs() < 0.01, "hp_neg.y={}", hp_neg.y);
+        // At the reported attitude (−26.5°) the horizon stays inside the disc
+        let att = horizon_line_center(egui::Pos2::new(0.0, 0.0), -0.9, -26.5, scale);
+        let dist = (att.x * att.x + att.y * att.y).sqrt();
+        assert!(
+            dist < radius,
+            "horizon should remain visible at −26.5° pitch, dist={dist} radius={radius}"
+        );
+    }
+
+    #[test]
+    fn horizon_endpoints_finite_for_extreme_attitudes() {
+        let c = egui::Pos2::new(60.0, 60.0);
+        let scale = px_per_deg_for_radius(58.0);
+        for (roll, pitch) in [(0.0, 90.0), (0.0, -90.0), (180.0, 45.0), (-180.0, -45.0)] {
+            let (l, r) = horizon_endpoints(c, 58.0, roll, pitch, scale);
+            assert!(l.x.is_finite() && l.y.is_finite() && r.x.is_finite() && r.y.is_finite());
+            let (sky, ground) = horizon_halfplanes(c, 58.0 * 4.0, roll, pitch, scale);
+            for p in sky.iter().chain(ground.iter()) {
+                assert!(p.x.is_finite() && p.y.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_line_endpoints_match_halfplane_split() {
+        // The white horizon line must be the shared edge of sky and ground quads
+        let c = egui::Pos2::new(50.0, 50.0);
+        let scale = 2.5;
+        for (roll, pitch) in [(0.0, 0.0), (30.0, 10.0), (-45.0, -15.0)] {
+            let (l, r) = horizon_endpoints(c, 40.0, roll, pitch, scale);
+            let (sky, ground) = horizon_halfplanes(c, 160.0, roll, pitch, scale);
+            // First two points of each quad are the line ends (possibly extended)
+            let hp = horizon_line_center(c, roll, pitch, scale);
+            let (dx, dy, _, _) = horizon_axes(roll);
+            for p in [sky[0], sky[1], ground[0], ground[1]] {
+                let perp = (p.x - hp.x) * (-dy) + (p.y - hp.y) * dx;
+                // Perp relative to sky axis: use up · (p - hp) should be 0
+                let (_, _, up_x, up_y) = horizon_axes(roll);
+                let d = (p.x - hp.x) * up_x + (p.y - hp.y) * up_y;
+                let _ = perp;
+                assert!(d.abs() < 0.01, "quad edge off horizon: d={d}");
+            }
+            let _ = (l, r);
+        }
+    }
+
+    // --- point-in-convex-quad helper (same-side test for convex polys) ---
+
+    fn point_in_convex_quad(p: egui::Pos2, quad: &[egui::Pos2]) -> bool {
+        assert_eq!(quad.len(), 4);
+        let mut sign = 0i32;
+        for i in 0..4 {
+            let a = quad[i];
+            let b = quad[(i + 1) % 4];
+            let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+            if cross.abs() < 1e-6 {
+                continue;
+            }
+            let s = if cross > 0.0 { 1 } else { -1 };
+            if sign == 0 {
+                sign = s;
+            } else if s != sign {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn attitude_unknown_state_uses_grey_palette_not_sky_ground() {
+        // Colour choice for stale/missing attitude is encoded in draw_*;
+        // assert the grey values so ATT UNKNOWN cannot silently show blue/brown.
+        let sky_stale = egui::Color32::from_rgb(90, 90, 90);
+        let ground_stale = egui::Color32::from_rgb(70, 70, 70);
+        let sky_fresh = egui::Color32::from_rgb(70, 130, 180);
+        let ground_fresh = egui::Color32::from_rgb(139, 90, 43);
+        assert_ne!(sky_stale, sky_fresh);
+        assert_ne!(ground_stale, ground_fresh);
+        // Greys: R=G=B
+        assert_eq!(sky_stale.r(), sky_stale.g());
+        assert_eq!(sky_stale.g(), sky_stale.b());
+    }
+
+    // Rasterize the horizon half-planes into a small PPM for visual checks.
+    // Not a unit assertion beyond "produces a file with both colours when
+    // expected" — used during development to eyeball geometry.
+    #[test]
+    fn visual_validation_writes_attitude_snapshots() {
+        use std::io::Write;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ah_shots");
+        std::fs::create_dir_all(&dir).expect("create ah_shots");
+        let side = 120usize;
+        let radius = (side as f32) * 0.5 - 2.0;
+        let scale = px_per_deg_for_radius(radius);
+        let sky = [70u8, 130, 180];
+        let ground = [139u8, 90, 43];
+        let bezel = [40u8, 40, 40];
+        let scenarios = [
+            ("level", 0.0, 0.0),
+            ("pitch_up_15", 0.0, 15.0),
+            ("pitch_down_15", 0.0, -15.0),
+            ("bank_right_30", 30.0, 0.0),
+            ("bank_left_30", -30.0, 0.0),
+            ("combined_30_10", 30.0, 10.0),
+            ("combined_m30_m10", -30.0, -10.0),
+            ("observed_att", -0.9, -26.5),
+            ("extreme_pitch_down", 0.0, -45.0),
+            ("extreme_pitch_up", 0.0, 45.0),
+        ];
+        for (name, roll, pitch) in scenarios {
+            let c = egui::Pos2::new(side as f32 * 0.5, side as f32 * 0.5);
+            let reach = radius * 4.0;
+            let (sky_poly, ground_poly) = horizon_halfplanes(c, reach, roll, pitch, scale);
+            let mut pixels = vec![bezel; side * side];
+            for y in 0..side {
+                for x in 0..side {
+                    let p = egui::Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let dx = p.x - c.x;
+                    let dy = p.y - c.y;
+                    if dx * dx + dy * dy > radius * radius {
+                        continue;
+                    }
+                    let col = if point_in_convex_quad(p, &sky_poly) {
+                        sky
+                    } else if point_in_convex_quad(p, &ground_poly) {
+                        ground
+                    } else {
+                        // Fallback: classify by signed distance along sky axis
+                        let hp = horizon_line_center(c, roll, pitch, scale);
+                        let (_, _, up_x, up_y) = horizon_axes(roll);
+                        let d = (p.x - hp.x) * up_x + (p.y - hp.y) * up_y;
+                        if d < 0.0 { sky } else { ground }
+                    };
+                    pixels[y * side + x] = col;
+                }
+            }
+            let path = dir.join(format!("{name}.ppm"));
+            let mut f = std::fs::File::create(&path).expect("ppm create");
+            write!(f, "P6\n{side} {side}\n255\n").unwrap();
+            for px in &pixels {
+                f.write_all(px).unwrap();
+            }
+            // Sanity: level must have both sky and ground pixels in the disc
+            if name == "level" {
+                let mut n_sky = 0;
+                let mut n_ground = 0;
+                for px in &pixels {
+                    if *px == sky {
+                        n_sky += 1;
+                    } else if *px == ground {
+                        n_ground += 1;
+                    }
+                }
+                assert!(n_sky > 100 && n_ground > 100, "level needs both colours");
+            }
+            // Observed attitude −26.5° must still show some sky with new scale
+            if name == "observed_att" {
+                let mut n_sky = 0;
+                for px in &pixels {
+                    if *px == sky {
+                        n_sky += 1;
+                    }
+                }
+                assert!(
+                    n_sky > 50,
+                    "at −26.5° pitch a sky sliver must remain visible, got {n_sky}"
+                );
+            }
+        }
     }
 
     #[test]

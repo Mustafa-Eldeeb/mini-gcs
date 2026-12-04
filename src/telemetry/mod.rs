@@ -1,6 +1,7 @@
 use mavlink::dialects::common::MavMessage;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -344,6 +345,7 @@ pub enum TransportState {
 
 // An event together with the time the receiver thread saw it, so the UI can
 // compute ages from real arrival times instead of when the queue was drained.
+#[derive(Clone)]
 pub struct Event {
     pub received_at: Instant,
     pub kind: TelemetryEvent,
@@ -358,14 +360,64 @@ impl Event {
     }
 }
 
+// High-frequency streams (Attitude, Position ~50 Hz each) use latest-value
+// storage instead of the bounded mpsc queue. Overwriting an old sample is
+// coalescing, not packet loss: the UI only needs the newest attitude/position.
+// Discrete events (acks, mission, transport) stay on the channel so they are
+// never silently replaced by a newer sample of the same kind.
+#[derive(Default)]
+pub struct SharedLatest {
+    attitude: Mutex<Option<Event>>,
+    position: Mutex<Option<Event>>,
+}
+
+impl SharedLatest {
+    pub fn store(&self, event: Event) {
+        match event.kind {
+            TelemetryEvent::Attitude { .. } => {
+                *self.attitude.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+            }
+            TelemetryEvent::Position { .. } => {
+                *self.position.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+            }
+            // Non-latest kinds are not stored here
+            _ => {}
+        }
+    }
+
+    pub fn attitude(&self) -> Option<Event> {
+        self.attitude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn position(&self) -> Option<Event> {
+        self.position
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+// True when the event should go through SharedLatest rather than the queue.
+pub fn is_latest_value_kind(kind: &TelemetryEvent) -> bool {
+    matches!(
+        kind,
+        TelemetryEvent::Attitude { .. } | TelemetryEvent::Position { .. }
+    )
+}
+
 // Counters shared between the receiver thread and the UI
 #[derive(Default)]
 pub struct Stats {
     // Every MAVLink message that arrived, including the ones we do not use
     pub received: AtomicU64,
-    // Events dropped because the channel to the UI was full
+    // Discrete (critical) events dropped because the UI queue was full even
+    // after a short retry. Attitude/Position never increment this — they are
+    // latest-value coalesced, not network losses.
     pub dropped: AtomicU64,
-    // Per-kind drops so a flood of one message type is visible on its own
+    // Per-kind breakdown of queue drops (heartbeat still rides the queue)
     pub dropped_heartbeat: AtomicU64,
     pub dropped_attitude: AtomicU64,
     pub dropped_position: AtomicU64,

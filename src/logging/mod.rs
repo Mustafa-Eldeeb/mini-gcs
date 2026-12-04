@@ -1,5 +1,5 @@
 use crate::mavlink::forward;
-use crate::telemetry::{Event, Stats, TelemetryEvent, TransportEvent};
+use crate::telemetry::{Event, SharedLatest, Stats, TelemetryEvent, TransportEvent};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -106,10 +106,15 @@ pub fn load_records(path: &Path) -> io::Result<Vec<LogRecord>> {
     Ok(records)
 }
 
-// Replays a log into the UI channel at the recorded inter-event gaps, looping
+// Replays a log into the UI at the recorded inter-event gaps, looping
 // forever. Each event is re-stamped with Instant::now() so the UI ages data
 // from replay time, not from the recording. Returns false if the channel closed.
-pub fn replay_once(records: &[LogRecord], tx: &mpsc::SyncSender<Event>, stats: &Stats) -> bool {
+pub fn replay_once(
+    records: &[LogRecord],
+    tx: &mpsc::SyncSender<Event>,
+    stats: &Stats,
+    latest: &SharedLatest,
+) -> bool {
     let Some(first) = records.first() else {
         return true;
     };
@@ -124,7 +129,7 @@ pub fn replay_once(records: &[LogRecord], tx: &mpsc::SyncSender<Event>, stats: &
             received_at: Instant::now(),
             kind: record.kind.clone(),
         };
-        if !forward(tx, event, stats) {
+        if !forward(tx, event, stats, latest) {
             return false;
         }
     }
@@ -132,7 +137,12 @@ pub fn replay_once(records: &[LogRecord], tx: &mpsc::SyncSender<Event>, stats: &
 }
 
 // Background replayer: load once, then replay_once in a loop until the UI goes away.
-pub fn spawn_replayer(path: PathBuf, tx: mpsc::SyncSender<Event>, stats: Arc<Stats>) {
+pub fn spawn_replayer(
+    path: PathBuf,
+    tx: mpsc::SyncSender<Event>,
+    stats: Arc<Stats>,
+    latest: Arc<SharedLatest>,
+) {
     thread::spawn(move || {
         let records = match load_records(&path) {
             Ok(r) if !r.is_empty() => r,
@@ -141,18 +151,18 @@ pub fn spawn_replayer(path: PathBuf, tx: mpsc::SyncSender<Event>, stats: Arc<Sta
                     "replay log empty: {}",
                     path.display()
                 ))));
-                let _ = forward(&tx, event, &stats);
+                let _ = forward(&tx, event, &stats, &latest);
                 return;
             }
             Err(e) => {
                 let event = Event::now(TelemetryEvent::Transport(TransportEvent::Failed(format!(
                     "replay open failed: {e}"
                 ))));
-                let _ = forward(&tx, event, &stats);
+                let _ = forward(&tx, event, &stats, &latest);
                 return;
             }
         };
-        while replay_once(&records, &tx, &stats) {}
+        while replay_once(&records, &tx, &stats, &latest) {}
     });
 }
 
@@ -262,10 +272,12 @@ mod tests {
         ];
         let (tx, rx) = mpsc::sync_channel(16);
         let stats = Stats::default();
+        let latest = SharedLatest::default();
         let started = Instant::now();
-        assert!(replay_once(&records, &tx, &stats));
+        assert!(replay_once(&records, &tx, &stats, &latest));
         drop(tx);
 
+        // Discrete Heartbeat rides the channel; Attitude/Position are latest-value.
         let mut kinds = Vec::new();
         let mut stamps = Vec::new();
         while let Ok(ev) = rx.recv() {
@@ -274,7 +286,7 @@ mod tests {
         }
         let elapsed = started.elapsed();
 
-        assert_eq!(kinds.len(), 3);
+        assert_eq!(kinds.len(), 1, "only Heartbeat should be on the channel");
         assert_eq!(
             kinds[0],
             TelemetryEvent::Heartbeat {
@@ -282,22 +294,18 @@ mod tests {
                 custom_mode: None,
             }
         );
-        assert!(
-            matches!(kinds[1], TelemetryEvent::Attitude { .. }),
-            "second event should be attitude"
-        );
-        assert!(
-            matches!(kinds[2], TelemetryEvent::Position { .. }),
-            "third event should be position"
-        );
+        let att = latest.attitude().expect("attitude coalesced into latest");
+        assert!(matches!(att.kind, TelemetryEvent::Attitude { .. }));
+        let pos = latest.position().expect("position coalesced into latest");
+        assert!(matches!(pos.kind, TelemetryEvent::Position { .. }));
         // Recorded gaps: 40 + 40 = 80 ms of sleep (allow a little slack the other way only)
         assert!(
             elapsed >= Duration::from_millis(80),
             "replay finished too fast: {elapsed:?}"
         );
-        // received_at must be fresh wall-clock stamps, monotonically non-decreasing
-        assert!(stamps[0] <= stamps[1] && stamps[1] <= stamps[2]);
-        assert!(stamps[2].duration_since(stamps[0]) >= Duration::from_millis(70));
+        // received_at must be fresh wall-clock stamps
+        assert!(stamps[0] <= att.received_at);
+        assert!(att.received_at <= pos.received_at);
     }
 
     #[test]
@@ -338,7 +346,8 @@ mod tests {
     fn empty_records_replay_returns_true_immediately() {
         let (tx, rx) = mpsc::sync_channel(4);
         let stats = Stats::default();
-        assert!(replay_once(&[], &tx, &stats));
+        let latest = SharedLatest::default();
+        assert!(replay_once(&[], &tx, &stats, &latest));
         drop(tx);
         assert!(rx.recv().is_err());
     }

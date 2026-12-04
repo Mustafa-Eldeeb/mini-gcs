@@ -1,5 +1,6 @@
 mod logging;
 mod mavlink;
+mod navigation;
 mod telemetry;
 mod ui;
 
@@ -7,7 +8,7 @@ use logging::LogWriter;
 use mavlink::{CHANNEL_CAPACITY, CliArgs, SharedConn, parse_cli, spawn_receiver, spawn_sender};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use telemetry::{Stats, VehicleId};
+use telemetry::{SharedLatest, Stats, VehicleId};
 use ui::GcsApp;
 
 fn main() -> eframe::Result<()> {
@@ -18,11 +19,12 @@ fn main() -> eframe::Result<()> {
     let stats = Arc::new(Stats::default());
     let shared = Arc::new(SharedConn::default());
     let vehicle = Arc::new(VehicleId::default());
+    let latest = Arc::new(SharedLatest::default());
 
     let replay_mode = replay.is_some();
     if let Some(path) = replay {
         // Replay: feed the UI from a log; no live link, no GCS heartbeat TX.
-        logging::spawn_replayer(path.into(), tx, Arc::clone(&stats));
+        logging::spawn_replayer(path.into(), tx, Arc::clone(&stats), Arc::clone(&latest));
     } else {
         // Live mode: log to logs/flight-<unix>.jsonl if the directory is writable.
         let log = LogWriter::create_default(Path::new("logs")).ok();
@@ -33,8 +35,14 @@ fn main() -> eframe::Result<()> {
             Arc::clone(&vehicle),
             endpoint,
             log,
+            Arc::clone(&latest),
         );
-        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+        spawn_sender(
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+        );
     }
 
     eframe::run_native(
@@ -48,6 +56,7 @@ fn main() -> eframe::Result<()> {
                 replay_mode,
                 shared,
                 vehicle,
+                latest,
             )))
         }),
     )
@@ -166,6 +175,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle = Arc::new(VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
         let rx_before = px4_gcs_rx_count();
 
         spawn_receiver(
@@ -175,8 +185,9 @@ mod tests {
             Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats));
+        spawn_sender(shared, tx, Arc::clone(&stats), Arc::clone(&latest));
 
         // 1) PX4 heartbeats must reach the GCS event channel
         assert!(
@@ -198,12 +209,16 @@ mod tests {
         );
 
         // 3) Vehicle position/attitude streams (configured at 50 Hz on this link)
-        assert!(
-            wait_for_event(&rx, Duration::from_secs(10), |e| {
-                matches!(e, TelemetryEvent::Position { .. })
-            }),
-            "no GLOBAL_POSITION_INT from PX4"
-        );
+        //    Attitude/Position use SharedLatest, not the channel.
+        let pos_deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_pos = false;
+        while Instant::now() < pos_deadline && !saw_pos {
+            saw_pos = latest.position().is_some();
+            if !saw_pos {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        assert!(saw_pos, "no GLOBAL_POSITION_INT from PX4");
 
         // 4) Stop PX4: link must leave Connected (Lost via heartbeat age, or
         //    transport failure if the connected UDP socket errors)
@@ -273,6 +288,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle = Arc::new(telemetry::VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
 
         spawn_receiver(
             tx.clone(),
@@ -281,8 +297,14 @@ mod tests {
             Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+        spawn_sender(
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+        );
 
         // Wait until we know the vehicle sysid from a heartbeat
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -363,6 +385,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle = Arc::new(telemetry::VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
 
         spawn_receiver(
             tx.clone(),
@@ -371,8 +394,14 @@ mod tests {
             Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+        spawn_sender(
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+        );
 
         // Wait for vehicle sysid
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -487,6 +516,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle = Arc::new(telemetry::VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
 
         spawn_receiver(
             tx.clone(),
@@ -495,8 +525,14 @@ mod tests {
             Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             None,
+            Arc::clone(&latest),
         );
-        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+        spawn_sender(
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+        );
 
         let deadline = Instant::now() + Duration::from_secs(15);
         while vehicle.load().is_none() && Instant::now() < deadline {
@@ -641,6 +677,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
         let vehicle = Arc::new(VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
@@ -648,8 +685,9 @@ mod tests {
             Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             Some(log),
+            Arc::clone(&latest),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats));
+        spawn_sender(shared, tx, Arc::clone(&stats), latest);
 
         // Drain for ~30 s so the UI-side channel never fills and drops events
         let deadline = Instant::now() + Duration::from_secs(30);

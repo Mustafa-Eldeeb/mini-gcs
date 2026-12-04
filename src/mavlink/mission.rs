@@ -99,6 +99,12 @@ pub fn mission_count_message(count: u16, target_system: u8) -> MavMessage {
 
 // MISSION_ITEM_INT for one planned item. lat/lon scaled to 1e7 as the wire format requires.
 // `current` marks the first item of a fresh upload.
+//
+// param4 (yaw) is NaN for navigation items: MAVLink defines NaN as "use the
+// system default yaw mode". PX4 then follows MPC_YAW_MODE (default: face the
+// next waypoint). Sending 0.0 would lock heading to north and make the
+// multicopter fly sideways toward the waypoint (observed: Yaw stuck at 0°
+// while ground track was ~252°).
 pub fn mission_item_int_for(
     item: &PlannedItem,
     seq: u16,
@@ -112,7 +118,7 @@ pub fn mission_item_int_for(
             (wp.lat * 1e7).round() as i32,
             (wp.lon * 1e7).round() as i32,
             wp.alt_m,
-            0.0, // yaw unused
+            0.0, // roll / pitch unused
         ),
         PlannedItem::Waypoint(wp) => (
             MavCmd::MAV_CMD_NAV_WAYPOINT,
@@ -137,7 +143,8 @@ pub fn mission_item_int_for(
         param1: 0.0, // hold time / pitch (unused)
         param2: 0.0, // accept radius
         param3,
-        param4: 0.0, // yaw (deg)
+        // Yaw: NaN = default heading mode (face next WP on PX4). Never 0.0.
+        param4: f32::NAN,
         x,
         y,
         z,
@@ -260,6 +267,38 @@ mod tests {
         assert_eq!(msg.x, 473_977_420);
         assert_eq!(msg.y, 85_455_940);
         assert!((msg.z - 50.0).abs() < f32::EPSILON);
+        // Yaw must be NaN (default heading mode), never 0.0 (north lock).
+        assert!(
+            msg.param4.is_nan(),
+            "waypoint yaw param4 must be NaN, got {}",
+            msg.param4
+        );
+    }
+
+    #[test]
+    fn all_navigation_items_send_nan_yaw() {
+        // Regression: param4=0.0 locked heading north and the multicopter
+        // flew sideways (yaw 0° while track ~252°). NaN = face next WP.
+        let wps = vec![sample_wp()];
+        let items = plan_items(
+            &wps,
+            PlanOptions {
+                takeoff: true,
+                rtl: true,
+            },
+        );
+        for (i, item) in items.iter().enumerate() {
+            let MavMessage::MISSION_ITEM_INT(msg) = mission_item_int_for(item, i as u16, 1, i == 0)
+            else {
+                panic!("expected MISSION_ITEM_INT for item {i}");
+            };
+            assert!(
+                msg.param4.is_nan(),
+                "item {i} ({:?}) yaw must be NaN, got {}",
+                item,
+                msg.param4
+            );
+        }
     }
 
     #[test]
