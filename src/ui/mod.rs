@@ -1,5 +1,8 @@
 use crate::mavlink::{
-    ArmResult, SharedConn, ack_timed_out, arm_disarm_message, arm_result_from_ack, send_message,
+    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, SharedConn, WP_REMOVE_RADIUS_PX, Waypoint,
+    ack_timed_out, arm_disarm_message, arm_result_from_ack, mission_count_message,
+    mission_item_for_request, mission_result_from_ack, mission_timed_out, nearest_waypoint_screen,
+    send_message,
 };
 use crate::telemetry::{
     Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
@@ -200,6 +203,51 @@ enum ArmPhase {
     Result { arm: bool, result: ArmResult },
 }
 
+// Mission upload flow: idle → MISSION_COUNT sent → answering MISSION_REQUEST* → ACK / timeout
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MissionPhase {
+    Idle,
+    // MISSION_COUNT sent; waiting for first MISSION_REQUEST*
+    CountSent { sent_at: Instant },
+    // Vehicle is pulling items; `sent` = number of MISSION_ITEM_INT answered so far
+    Transferring { sent_at: Instant, sent: u16 },
+    Result(MissionResult),
+}
+
+// Draws the planned mission path and numbered waypoint markers.
+fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
+    if waypoints.is_empty() {
+        return;
+    }
+    let projected: Vec<egui::Pos2> = waypoints
+        .iter()
+        .map(|wp| {
+            let v = projector.project(lon_lat(wp.lon, wp.lat));
+            egui::Pos2::new(v.x, v.y)
+        })
+        .collect();
+    if projected.len() >= 2 {
+        painter.add(egui::Shape::line(
+            projected.clone(),
+            egui::Stroke::new(2.5, egui::Color32::from_rgb(255, 140, 0)),
+        ));
+    }
+    for (i, p) in projected.iter().enumerate() {
+        painter.add(egui::Shape::circle_filled(
+            *p,
+            9.0,
+            egui::Color32::from_rgb(255, 140, 0),
+        ));
+        painter.text(
+            *p,
+            egui::Align2::CENTER_CENTER,
+            format!("{}", i + 1),
+            egui::FontId::proportional(11.0),
+            egui::Color32::BLACK,
+        );
+    }
+}
+
 pub struct GcsApp {
     rx: mpsc::Receiver<Event>,
     stats: Arc<Stats>,
@@ -231,6 +279,11 @@ pub struct GcsApp {
     // Vehicle system id learned from heartbeats (command target)
     vehicle: Arc<VehicleId>,
     arm_phase: ArmPhase,
+    // Operator mission plan (empty until Plan mode is used)
+    waypoints: Vec<Waypoint>,
+    // True while left-click on the map appends a waypoint
+    plan_mode: bool,
+    mission_phase: MissionPhase,
 }
 
 impl GcsApp {
@@ -264,6 +317,9 @@ impl GcsApp {
             shared,
             vehicle,
             arm_phase: ArmPhase::Idle,
+            waypoints: Vec::new(),
+            plan_mode: false,
+            mission_phase: MissionPhase::Idle,
         }
     }
 
@@ -351,7 +407,88 @@ impl GcsApp {
                         };
                     }
                 }
+                TelemetryEvent::MissionAck { result } => {
+                    if matches!(
+                        self.mission_phase,
+                        MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
+                    ) {
+                        self.mission_phase = MissionPhase::Result(mission_result_from_ack(result));
+                    }
+                }
+                TelemetryEvent::MissionRequest { seq } => {
+                    self.on_mission_request(seq);
+                }
             }
+        }
+    }
+
+    // Vehicle pulled item `seq` during upload: answer with MISSION_ITEM_INT.
+    fn on_mission_request(&mut self, seq: u16) {
+        if !matches!(
+            self.mission_phase,
+            MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
+        ) {
+            return;
+        }
+        let Some(sysid) = self.vehicle.load() else {
+            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            return;
+        };
+        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
+        let Some(msg) = mission_item_for_request(seq, &self.waypoints, target) else {
+            // Out-of-range request: stop rather than loop forever
+            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            return;
+        };
+        match send_message(&self.shared, &msg) {
+            Ok(()) => {
+                self.mission_phase = MissionPhase::Transferring {
+                    sent_at: Instant::now(),
+                    sent: seq.saturating_add(1),
+                };
+            }
+            Err(e) => {
+                self.tx_error = Some(format!("mission item send: {e}"));
+                self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            }
+        }
+    }
+
+    // Start a mission upload: MISSION_COUNT first, then answer MISSION_REQUEST*.
+    fn start_mission_upload(&mut self) {
+        if self.waypoints.is_empty() {
+            return;
+        }
+        let Some(sysid) = self.vehicle.load() else {
+            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            return;
+        };
+        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
+        let count = u16::try_from(self.waypoints.len()).unwrap_or(u16::MAX);
+        let msg = mission_count_message(count, target);
+        match send_message(&self.shared, &msg) {
+            Ok(()) => {
+                self.mission_phase = MissionPhase::CountSent {
+                    sent_at: Instant::now(),
+                };
+            }
+            Err(e) => {
+                self.tx_error = Some(format!("mission count send: {e}"));
+                self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            }
+        }
+    }
+
+    // Promote an in-flight upload to TimedOut when the vehicle goes quiet.
+    fn check_mission_timeout(&mut self) {
+        let sent_at = match self.mission_phase {
+            MissionPhase::CountSent { sent_at } | MissionPhase::Transferring { sent_at, .. } => {
+                sent_at
+            }
+            _ => return,
+        };
+        if mission_timed_out(sent_at, Instant::now()) {
+            self.mission_phase = MissionPhase::Result(MissionResult::TimedOut);
         }
     }
 
@@ -479,6 +616,78 @@ impl GcsApp {
         }
     }
 
+    // Mission plan controls: Plan toggle, waypoint count, Upload / Clear, status.
+    fn show_mission_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
+        self.check_mission_timeout();
+        let can_command = link == LinkState::Connected && !self.replay;
+        let uploading = matches!(
+            self.mission_phase,
+            MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
+        );
+
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.plan_mode, "Plan")
+                .on_hover_text("Left-click map to add waypoint, right-click to remove")
+                .clicked()
+            {
+                self.plan_mode = !self.plan_mode;
+            }
+            ui.label(format!("{} WP", self.waypoints.len()));
+        });
+        if self.plan_mode {
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 140, 0),
+                "Left-click add · right-click remove",
+            );
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(can_command && !uploading, |ui| {
+                if ui
+                    .button("Upload")
+                    .on_hover_text("Send MISSION_COUNT + items to the vehicle")
+                    .clicked()
+                {
+                    self.start_mission_upload();
+                }
+            });
+            if ui.button("Clear plan").clicked() {
+                self.waypoints.clear();
+                self.mission_phase = MissionPhase::Idle;
+            }
+        });
+        if !can_command && self.replay {
+            ui.colored_label(egui::Color32::GRAY, "Mission disabled in replay");
+        }
+
+        match self.mission_phase {
+            MissionPhase::CountSent { .. } => {
+                ui.colored_label(egui::Color32::YELLOW, "Mission: waiting for request…");
+            }
+            MissionPhase::Transferring { sent, .. } => {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Mission: transferring {sent}/{}…", self.waypoints.len()),
+                );
+            }
+            MissionPhase::Result(result) => {
+                let (color, text) = match result {
+                    MissionResult::Accepted => {
+                        (egui::Color32::GREEN, "Mission: accepted".to_string())
+                    }
+                    MissionResult::Denied => (egui::Color32::RED, "Mission: denied".to_string()),
+                    MissionResult::Failed => (egui::Color32::RED, "Mission: failed".to_string()),
+                    MissionResult::TimedOut => {
+                        (egui::Color32::YELLOW, "Mission: timeout".to_string())
+                    }
+                };
+                ui.colored_label(color, text);
+            }
+            MissionPhase::Idle => {}
+        }
+    }
+
     // Recompute messages per second about once a second. The check instant
     // advances by the measured elapsed time (not Instant::now) so the 1 s
     // cadence does not drift when the UI frame rate jitters.
@@ -569,6 +778,9 @@ impl eframe::App for GcsApp {
 
                 ui.separator();
                 self.show_arm_ui(ui, link);
+
+                ui.separator();
+                self.show_mission_ui(ui, link);
 
                 ui.separator();
                 let now = Instant::now();
@@ -674,11 +886,46 @@ impl eframe::App for GcsApp {
             let screen_pos = projector.project(position);
             let painter = ui.painter_at(map.rect);
             draw_breadcrumb(&painter, &projector, &self.breadcrumb);
+            draw_mission(&painter, &projector, &self.waypoints);
             draw_vehicle(
                 &painter,
                 egui::Pos2::new(screen_pos.x, screen_pos.y),
                 t.yaw_deg,
             );
+
+            // Plan mode: primary click adds a waypoint, secondary removes the nearest
+            if self.plan_mode {
+                if map.clicked_by(egui::PointerButton::Primary)
+                    && let Some(pos) = map.interact_pointer_pos()
+                {
+                    let geo = projector.unproject(pos.to_vec2());
+                    // walkers Position: x() = lon, y() = lat
+                    if valid_gps(geo.y(), geo.x()) {
+                        self.waypoints.push(Waypoint {
+                            lat: geo.y(),
+                            lon: geo.x(),
+                            alt_m: DEFAULT_MISSION_ALT_M,
+                        });
+                    }
+                }
+                if map.clicked_by(egui::PointerButton::Secondary)
+                    && let Some(pos) = map.interact_pointer_pos()
+                {
+                    let projected: Vec<(f32, f32)> = self
+                        .waypoints
+                        .iter()
+                        .map(|wp| {
+                            let v = projector.project(lon_lat(wp.lon, wp.lat));
+                            (v.x, v.y)
+                        })
+                        .collect();
+                    if let Some(idx) =
+                        nearest_waypoint_screen((pos.x, pos.y), &projected, WP_REMOVE_RADIUS_PX)
+                    {
+                        self.waypoints.remove(idx);
+                    }
+                }
+            }
         });
 
         // About 30 FPS: redraw every 33 ms

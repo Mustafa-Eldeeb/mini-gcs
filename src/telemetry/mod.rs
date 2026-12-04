@@ -170,6 +170,14 @@ pub enum TelemetryEvent {
         command: u16,
         result: u8,
     },
+    // MISSION_ACK.mavtype (raw MAV_MISSION_RESULT)
+    MissionAck {
+        result: u8,
+    },
+    // MISSION_REQUEST / MISSION_REQUEST_INT during mission upload
+    MissionRequest {
+        seq: u16,
+    },
     // Reports the state of the transport itself (socket / recv errors)
     Transport(TransportEvent),
     // A transmit error (Some) or its recovery (None)
@@ -222,6 +230,12 @@ enum FullEvent {
         command: u16,
         result: u8,
     },
+    MissionAck {
+        result: u8,
+    },
+    MissionRequest {
+        seq: u16,
+    },
     Transport(TransportEvent),
     TxError(Option<String>),
 }
@@ -272,6 +286,8 @@ impl From<FullEvent> for TelemetryEvent {
             FullEvent::CommandAck { command, result } => {
                 TelemetryEvent::CommandAck { command, result }
             }
+            FullEvent::MissionAck { result } => TelemetryEvent::MissionAck { result },
+            FullEvent::MissionRequest { seq } => TelemetryEvent::MissionRequest { seq },
             FullEvent::Transport(t) => TelemetryEvent::Transport(t),
             FullEvent::TxError(e) => TelemetryEvent::TxError(e),
         }
@@ -426,6 +442,11 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
             command: a.command as u16,
             result: a.result as u8,
         }),
+        MavMessage::MISSION_ACK(a) => Some(TelemetryEvent::MissionAck {
+            result: a.mavtype as u8,
+        }),
+        // PX4 answers a write with MISSION_REQUEST_INT (the modern request)
+        MavMessage::MISSION_REQUEST_INT(r) => Some(TelemetryEvent::MissionRequest { seq: r.seq }),
         _ => None,
     }
 }
@@ -809,6 +830,38 @@ mod tests {
             result: mavlink::dialects::common::MavResult::MAV_RESULT_ACCEPTED,
         });
         assert_eq!(parse(GCS_SYSTEM_ID as u32, msg), None);
+    }
+
+    #[test]
+    fn mission_ack_and_request_are_forwarded_as_raw_ids() {
+        use mavlink::dialects::common::{
+            MISSION_ACK_DATA, MISSION_REQUEST_INT_DATA, MavMissionResult,
+        };
+        let ack = MavMessage::MISSION_ACK(MISSION_ACK_DATA {
+            target_system: 255,
+            target_component: 0,
+            mavtype: MavMissionResult::MAV_MISSION_ACCEPTED,
+        });
+        assert_eq!(
+            parse(1, ack),
+            Some(TelemetryEvent::MissionAck { result: 0 })
+        );
+        let req = MavMessage::MISSION_REQUEST_INT(MISSION_REQUEST_INT_DATA {
+            seq: 2,
+            target_system: 255,
+            target_component: 190,
+        });
+        assert_eq!(
+            parse(1, req),
+            Some(TelemetryEvent::MissionRequest { seq: 2 })
+        );
+        // Loop-back of our own frames stays ignored
+        let gcs_req = MavMessage::MISSION_REQUEST_INT(MISSION_REQUEST_INT_DATA {
+            seq: 2,
+            target_system: 255,
+            target_component: 190,
+        });
+        assert_eq!(parse(GCS_SYSTEM_ID as u32, gcs_req), None);
     }
 
     #[test]
