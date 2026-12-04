@@ -178,6 +178,10 @@ pub enum TelemetryEvent {
     MissionRequest {
         seq: u16,
     },
+    // MISSION_CURRENT.seq — current target mission item (raw u16)
+    MissionCurrent {
+        seq: u16,
+    },
     // Reports the state of the transport itself (socket / recv errors)
     Transport(TransportEvent),
     // A transmit error (Some) or its recovery (None)
@@ -236,6 +240,9 @@ enum FullEvent {
     MissionRequest {
         seq: u16,
     },
+    MissionCurrent {
+        seq: u16,
+    },
     Transport(TransportEvent),
     TxError(Option<String>),
 }
@@ -288,6 +295,7 @@ impl From<FullEvent> for TelemetryEvent {
             }
             FullEvent::MissionAck { result } => TelemetryEvent::MissionAck { result },
             FullEvent::MissionRequest { seq } => TelemetryEvent::MissionRequest { seq },
+            FullEvent::MissionCurrent { seq } => TelemetryEvent::MissionCurrent { seq },
             FullEvent::Transport(t) => TelemetryEvent::Transport(t),
             FullEvent::TxError(e) => TelemetryEvent::TxError(e),
         }
@@ -447,6 +455,7 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
         }),
         // PX4 answers a write with MISSION_REQUEST_INT (the modern request)
         MavMessage::MISSION_REQUEST_INT(r) => Some(TelemetryEvent::MissionRequest { seq: r.seq }),
+        MavMessage::MISSION_CURRENT(c) => Some(TelemetryEvent::MissionCurrent { seq: c.seq }),
         _ => None,
     }
 }
@@ -862,6 +871,26 @@ mod tests {
             target_component: 190,
         });
         assert_eq!(parse(GCS_SYSTEM_ID as u32, gcs_req), None);
+    }
+
+    #[test]
+    fn mission_current_is_forwarded_as_raw_seq() {
+        use mavlink::dialects::common::MISSION_CURRENT_DATA;
+        assert_eq!(
+            parse(
+                1,
+                MavMessage::MISSION_CURRENT(MISSION_CURRENT_DATA { seq: 3 })
+            ),
+            Some(TelemetryEvent::MissionCurrent { seq: 3 })
+        );
+        // Loop-back of our own frames stays ignored
+        assert_eq!(
+            parse(
+                GCS_SYSTEM_ID as u32,
+                MavMessage::MISSION_CURRENT(MISSION_CURRENT_DATA { seq: 3 })
+            ),
+            None
+        );
     }
 
     #[test]

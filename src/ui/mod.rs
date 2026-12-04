@@ -1,7 +1,8 @@
 use crate::mavlink::{
-    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, SharedConn, WP_REMOVE_RADIUS_PX, Waypoint,
-    ack_timed_out, arm_disarm_message, arm_result_from_ack, mission_count_message,
-    mission_item_for_request, mission_result_from_ack, mission_timed_out, nearest_waypoint_screen,
+    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, SharedConn, WP_REMOVE_RADIUS_PX,
+    Waypoint, ack_timed_out, arm_disarm_message, arm_result_from_ack, mission_count_message,
+    mission_item_for_request, mission_result_from_ack, mission_start_message,
+    mission_start_result_from_ack, mission_timed_out, nearest_waypoint_screen, plan_items,
     send_message,
 };
 use crate::telemetry::{
@@ -214,6 +215,14 @@ enum MissionPhase {
     Result(MissionResult),
 }
 
+// MAV_CMD_MISSION_START flow (after a successful upload)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StartPhase {
+    Idle,
+    Waiting { sent_at: Instant },
+    Result(MissionResult),
+}
+
 // Draws the planned mission path and numbered waypoint markers.
 fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
     if waypoints.is_empty() {
@@ -283,7 +292,16 @@ pub struct GcsApp {
     waypoints: Vec<Waypoint>,
     // True while left-click on the map appends a waypoint
     plan_mode: bool,
+    // Default altitude for new plan-mode clicks (metres AGL)
+    plan_alt_m: f32,
+    // Expand the uploaded mission with takeoff first / RTL last
+    include_takeoff: bool,
+    include_rtl: bool,
     mission_phase: MissionPhase,
+    // Last MISSION_CURRENT.seq seen from the vehicle
+    mission_current: Option<u16>,
+    // In-flight MAV_CMD_MISSION_START
+    start_phase: StartPhase,
 }
 
 impl GcsApp {
@@ -319,7 +337,12 @@ impl GcsApp {
             arm_phase: ArmPhase::Idle,
             waypoints: Vec::new(),
             plan_mode: false,
+            plan_alt_m: DEFAULT_MISSION_ALT_M,
+            include_takeoff: false,
+            include_rtl: false,
             mission_phase: MissionPhase::Idle,
+            mission_current: None,
+            start_phase: StartPhase::Idle,
         }
     }
 
@@ -406,6 +429,11 @@ impl GcsApp {
                             result: arm_result,
                         };
                     }
+                    if matches!(self.start_phase, StartPhase::Waiting { .. })
+                        && let Some(start_result) = mission_start_result_from_ack(command, result)
+                    {
+                        self.start_phase = StartPhase::Result(start_result);
+                    }
                 }
                 TelemetryEvent::MissionAck { result } => {
                     if matches!(
@@ -417,6 +445,9 @@ impl GcsApp {
                 }
                 TelemetryEvent::MissionRequest { seq } => {
                     self.on_mission_request(seq);
+                }
+                TelemetryEvent::MissionCurrent { seq } => {
+                    self.mission_current = Some(seq);
                 }
             }
         }
@@ -435,7 +466,8 @@ impl GcsApp {
             return;
         };
         let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let Some(msg) = mission_item_for_request(seq, &self.waypoints, target) else {
+        let items = plan_items(&self.waypoints, self.plan_options());
+        let Some(msg) = mission_item_for_request(seq, &items, target) else {
             // Out-of-range request: stop rather than loop forever
             self.mission_phase = MissionPhase::Result(MissionResult::Failed);
             return;
@@ -464,13 +496,15 @@ impl GcsApp {
             return;
         };
         let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let count = u16::try_from(self.waypoints.len()).unwrap_or(u16::MAX);
+        let items = plan_items(&self.waypoints, self.plan_options());
+        let count = u16::try_from(items.len()).unwrap_or(u16::MAX);
         let msg = mission_count_message(count, target);
         match send_message(&self.shared, &msg) {
             Ok(()) => {
                 self.mission_phase = MissionPhase::CountSent {
                     sent_at: Instant::now(),
                 };
+                self.start_phase = StartPhase::Idle;
             }
             Err(e) => {
                 self.tx_error = Some(format!("mission count send: {e}"));
@@ -479,16 +513,59 @@ impl GcsApp {
         }
     }
 
-    // Promote an in-flight upload to TimedOut when the vehicle goes quiet.
+    fn plan_options(&self) -> PlanOptions {
+        PlanOptions {
+            takeoff: self.include_takeoff,
+            rtl: self.include_rtl,
+        }
+    }
+
+    // Number of wire items that will be uploaded for the current plan.
+    fn mission_item_count(&self) -> usize {
+        plan_items(&self.waypoints, self.plan_options()).len()
+    }
+
+    // Send MAV_CMD_MISSION_START (from seq 0) after a successful upload.
+    fn start_mission(&mut self) {
+        let Some(sysid) = self.vehicle.load() else {
+            self.start_phase = StartPhase::Result(MissionResult::Failed);
+            return;
+        };
+        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
+        let msg = mission_start_message(target, 0);
+        match send_message(&self.shared, &msg) {
+            Ok(()) => {
+                self.start_phase = StartPhase::Waiting {
+                    sent_at: Instant::now(),
+                };
+            }
+            Err(e) => {
+                self.tx_error = Some(format!("mission start send: {e}"));
+                self.start_phase = StartPhase::Result(MissionResult::Failed);
+            }
+        }
+    }
+
+    // Promote an in-flight upload / start to TimedOut when the vehicle goes quiet.
     fn check_mission_timeout(&mut self) {
         let sent_at = match self.mission_phase {
             MissionPhase::CountSent { sent_at } | MissionPhase::Transferring { sent_at, .. } => {
                 sent_at
             }
-            _ => return,
+            MissionPhase::Idle | MissionPhase::Result(_) => {
+                if let StartPhase::Waiting { sent_at } = self.start_phase {
+                    sent_at
+                } else {
+                    return;
+                }
+            }
         };
         if mission_timed_out(sent_at, Instant::now()) {
-            self.mission_phase = MissionPhase::Result(MissionResult::TimedOut);
+            if matches!(self.start_phase, StartPhase::Waiting { .. }) {
+                self.start_phase = StartPhase::Result(MissionResult::TimedOut);
+            } else {
+                self.mission_phase = MissionPhase::Result(MissionResult::TimedOut);
+            }
         }
     }
 
@@ -633,9 +710,28 @@ impl GcsApp {
             {
                 self.plan_mode = !self.plan_mode;
             }
-            ui.label(format!("{} WP", self.waypoints.len()));
+            ui.label(format!(
+                "{} WP / {} items",
+                self.waypoints.len(),
+                self.mission_item_count()
+            ));
         });
         if self.plan_mode {
+            ui.horizontal(|ui| {
+                ui.label("Alt (m)");
+                ui.add(
+                    egui::DragValue::new(&mut self.plan_alt_m)
+                        .range(1.0..=500.0)
+                        .speed(1.0)
+                        .suffix(" m"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.include_takeoff, "Takeoff")
+                    .on_hover_text("Prepend MAV_CMD_NAV_TAKEOFF at the first waypoint");
+                ui.checkbox(&mut self.include_rtl, "RTL")
+                    .on_hover_text("Append MAV_CMD_NAV_RETURN_TO_LAUNCH");
+            });
             ui.colored_label(
                 egui::Color32::from_rgb(255, 140, 0),
                 "Left-click add · right-click remove",
@@ -655,10 +751,30 @@ impl GcsApp {
             if ui.button("Clear plan").clicked() {
                 self.waypoints.clear();
                 self.mission_phase = MissionPhase::Idle;
+                self.start_phase = StartPhase::Idle;
             }
         });
+
+        // Start only after a successful upload of the current plan
+        if can_command
+            && matches!(
+                self.mission_phase,
+                MissionPhase::Result(MissionResult::Accepted)
+            )
+            && matches!(self.start_phase, StartPhase::Idle | StartPhase::Result(_))
+            && ui
+                .button("Start mission")
+                .on_hover_text("Send MAV_CMD_MISSION_START (seq 0)")
+                .clicked()
+        {
+            self.start_mission();
+        }
         if !can_command && self.replay {
             ui.colored_label(egui::Color32::GRAY, "Mission disabled in replay");
+        }
+
+        if let Some(seq) = self.mission_current {
+            ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Current WP: {seq}"));
         }
 
         match self.mission_phase {
@@ -668,7 +784,10 @@ impl GcsApp {
             MissionPhase::Transferring { sent, .. } => {
                 ui.colored_label(
                     egui::Color32::YELLOW,
-                    format!("Mission: transferring {sent}/{}…", self.waypoints.len()),
+                    format!(
+                        "Mission: transferring {sent}/{}…",
+                        self.mission_item_count()
+                    ),
                 );
             }
             MissionPhase::Result(result) => {
@@ -685,6 +804,26 @@ impl GcsApp {
                 ui.colored_label(color, text);
             }
             MissionPhase::Idle => {}
+        }
+
+        match self.start_phase {
+            StartPhase::Waiting { .. } => {
+                ui.colored_label(egui::Color32::YELLOW, "Start: waiting for ACK…");
+            }
+            StartPhase::Result(result) => {
+                let (color, text) = match result {
+                    MissionResult::Accepted => {
+                        (egui::Color32::GREEN, "Start: accepted".to_string())
+                    }
+                    MissionResult::Denied => (egui::Color32::RED, "Start: denied".to_string()),
+                    MissionResult::Failed => (egui::Color32::RED, "Start: failed".to_string()),
+                    MissionResult::TimedOut => {
+                        (egui::Color32::YELLOW, "Start: timeout".to_string())
+                    }
+                };
+                ui.colored_label(color, text);
+            }
+            StartPhase::Idle => {}
         }
     }
 
@@ -904,7 +1043,7 @@ impl eframe::App for GcsApp {
                         self.waypoints.push(Waypoint {
                             lat: geo.y(),
                             lon: geo.x(),
-                            alt_m: DEFAULT_MISSION_ALT_M,
+                            alt_m: self.plan_alt_m,
                         });
                     }
                 }

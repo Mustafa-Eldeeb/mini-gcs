@@ -350,8 +350,8 @@ mod tests {
     #[ignore = "requires running docker container px4-sitl (--network host)"]
     fn px4_sitl_mission_upload() {
         use crate::mavlink::{
-            Waypoint, mission_count_message, mission_item_for_request, mission_result_from_ack,
-            send_message,
+            PlanOptions, Waypoint, mission_count_message, mission_item_for_request,
+            mission_result_from_ack, plan_items, send_message,
         };
 
         assert!(
@@ -400,9 +400,10 @@ mod tests {
             },
         ];
 
-        let count_msg = mission_count_message(u16::try_from(waypoints.len()).unwrap(), target);
+        let items = plan_items(&waypoints, PlanOptions::default());
+        let count_msg = mission_count_message(u16::try_from(items.len()).unwrap(), target);
         send_message(&shared, &count_msg).expect("send MISSION_COUNT");
-        println!("sent MISSION_COUNT count={}", waypoints.len());
+        println!("sent MISSION_COUNT count={}", items.len());
 
         // Answer MISSION_REQUEST_INT until MISSION_ACK (or timeout)
         let mut ack_result: Option<u8> = None;
@@ -414,7 +415,7 @@ mod tests {
                     TelemetryEvent::MissionRequest { seq } => {
                         println!("MISSION_REQUEST_INT seq={seq}");
                         requests_seen.push(seq);
-                        let Some(item) = mission_item_for_request(seq, &waypoints, target) else {
+                        let Some(item) = mission_item_for_request(seq, &items, target) else {
                             panic!("vehicle requested out-of-range seq {seq}");
                         };
                         send_message(&shared, &item).expect("send MISSION_ITEM_INT");

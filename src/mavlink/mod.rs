@@ -3,8 +3,10 @@ mod mission;
 
 pub use command::{ArmResult, ack_timed_out, arm_disarm_message, arm_result_from_ack};
 pub use mission::{
-    DEFAULT_MISSION_ALT_M, MissionResult, WP_REMOVE_RADIUS_PX, Waypoint, mission_count_message,
-    mission_item_for_request, mission_result_from_ack, mission_timed_out, nearest_waypoint_screen,
+    DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, WP_REMOVE_RADIUS_PX, Waypoint,
+    mission_count_message, mission_item_for_request, mission_result_from_ack,
+    mission_start_message, mission_start_result_from_ack, mission_timed_out,
+    nearest_waypoint_screen, plan_items,
 };
 
 use crate::logging::LogWriter;

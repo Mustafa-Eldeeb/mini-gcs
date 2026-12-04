@@ -1,5 +1,6 @@
 use mavlink::dialects::common::{
-    MISSION_COUNT_DATA, MISSION_ITEM_INT_DATA, MavCmd, MavFrame, MavMessage, MavMissionResult,
+    COMMAND_LONG_DATA, MISSION_COUNT_DATA, MISSION_ITEM_INT_DATA, MavCmd, MavFrame, MavMessage,
+    MavMissionResult, MavResult,
 };
 
 // How long the UI waits for mission protocol messages before timing out
@@ -15,6 +16,40 @@ pub struct Waypoint {
     pub lat: f64,
     pub lon: f64,
     pub alt_m: f32,
+}
+
+// Operator options that change the uploaded mission item list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    // Prepend MAV_CMD_NAV_TAKEOFF at the first waypoint location
+    pub takeoff: bool,
+    // Append MAV_CMD_NAV_RETURN_TO_LAUNCH
+    pub rtl: bool,
+}
+
+// One wire item produced from the plan (waypoint list + options).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlannedItem {
+    Takeoff(Waypoint),
+    Waypoint(Waypoint),
+    Rtl,
+}
+
+// Expands operator waypoints into the exact sequence uploaded to the vehicle.
+pub fn plan_items(waypoints: &[Waypoint], opts: PlanOptions) -> Vec<PlannedItem> {
+    let mut items = Vec::with_capacity(waypoints.len() + 2);
+    if opts.takeoff
+        && let Some(&wp) = waypoints.first()
+    {
+        items.push(PlannedItem::Takeoff(wp));
+    }
+    for &wp in waypoints {
+        items.push(PlannedItem::Waypoint(wp));
+    }
+    if opts.rtl && !waypoints.is_empty() {
+        items.push(PlannedItem::Rtl);
+    }
+    items
 }
 
 // Outcome of a mission upload, as shown in the UI (raw MAV_MISSION_* preserved).
@@ -62,24 +97,41 @@ pub fn mission_count_message(count: u16, target_system: u8) -> MavMessage {
     })
 }
 
-// MISSION_ITEM_INT for one waypoint. lat/lon scaled to 1e7 as the wire format requires.
+// MISSION_ITEM_INT for one planned item. lat/lon scaled to 1e7 as the wire format requires.
 // `current` marks the first item of a fresh upload.
-pub fn mission_item_int_message(
-    wp: Waypoint,
+pub fn mission_item_int_for(
+    item: &PlannedItem,
     seq: u16,
     target_system: u8,
     current: bool,
 ) -> MavMessage {
+    let (command, x, y, z, param3) = match item {
+        PlannedItem::Takeoff(wp) => (
+            MavCmd::MAV_CMD_NAV_TAKEOFF,
+            (wp.lat * 1e7).round() as i32,
+            (wp.lon * 1e7).round() as i32,
+            wp.alt_m,
+            0.0, // yaw unused
+        ),
+        PlannedItem::Waypoint(wp) => (
+            MavCmd::MAV_CMD_NAV_WAYPOINT,
+            (wp.lat * 1e7).round() as i32,
+            (wp.lon * 1e7).round() as i32,
+            wp.alt_m,
+            0.0, // pass radius
+        ),
+        PlannedItem::Rtl => (MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0.0, 0.0),
+    };
     MavMessage::MISSION_ITEM_INT(MISSION_ITEM_INT_DATA {
-        param1: 0.0, // hold time (s)
-        param2: 0.0, // accept radius (m)
-        param3: 0.0, // pass radius (m)
+        param1: 0.0, // hold time / pitch (unused)
+        param2: 0.0, // accept radius
+        param3,
         param4: 0.0, // yaw (deg)
-        x: (wp.lat * 1e7).round() as i32,
-        y: (wp.lon * 1e7).round() as i32,
-        z: wp.alt_m,
+        x,
+        y,
+        z,
         seq,
-        command: MavCmd::MAV_CMD_NAV_WAYPOINT,
+        command,
         target_system,
         target_component: 0,
         frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
@@ -91,11 +143,44 @@ pub fn mission_item_int_message(
 // Item the vehicle is asking for during upload. Returns None when seq is out of range.
 pub fn mission_item_for_request(
     seq: u16,
-    waypoints: &[Waypoint],
+    items: &[PlannedItem],
     target_system: u8,
 ) -> Option<MavMessage> {
-    let wp = waypoints.get(seq as usize)?;
-    Some(mission_item_int_message(*wp, seq, target_system, seq == 0))
+    let item = items.get(seq as usize)?;
+    Some(mission_item_int_for(item, seq, target_system, seq == 0))
+}
+
+// MAV_CMD_MISSION_START as COMMAND_LONG: param1 = first item seq, param2 = 0 (no reset).
+pub fn mission_start_message(target_system: u8, first_seq: u16) -> MavMessage {
+    MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+        param1: first_seq as f32,
+        param2: 0.0,
+        param3: 0.0,
+        param4: 0.0,
+        param5: 0.0,
+        param6: 0.0,
+        param7: 0.0,
+        command: MavCmd::MAV_CMD_MISSION_START,
+        target_system,
+        target_component: 0,
+        confirmation: 0,
+    })
+}
+
+// Maps a COMMAND_ACK for MAV_CMD_MISSION_START. None when the ACK is for another command.
+pub fn mission_start_result_from_ack(command: u16, result: u8) -> Option<MissionResult> {
+    if command != MavCmd::MAV_CMD_MISSION_START as u16 {
+        return None;
+    }
+    Some(match result {
+        r if r == MavResult::MAV_RESULT_ACCEPTED as u8 => MissionResult::Accepted,
+        r if r == MavResult::MAV_RESULT_DENIED as u8
+            || r == MavResult::MAV_RESULT_TEMPORARILY_REJECTED as u8 =>
+        {
+            MissionResult::Denied
+        }
+        _ => MissionResult::Failed,
+    })
 }
 
 // True when `sent_at` is old enough that we should give up waiting for mission traffic.
@@ -151,8 +236,8 @@ mod tests {
 
     #[test]
     fn mission_item_int_scales_lat_lon_and_sets_frame() {
-        let MavMessage::MISSION_ITEM_INT(msg) = mission_item_int_message(sample_wp(), 2, 1, false)
-        else {
+        let items = plan_items(&[sample_wp()], PlanOptions::default());
+        let MavMessage::MISSION_ITEM_INT(msg) = mission_item_int_for(&items[0], 2, 1, false) else {
             panic!("expected MISSION_ITEM_INT");
         };
         assert_eq!(msg.seq, 2);
@@ -168,21 +253,108 @@ mod tests {
 
     #[test]
     fn first_item_is_current_others_are_not() {
-        let wps = vec![sample_wp(), sample_wp()];
+        let items = plan_items(&[sample_wp(), sample_wp()], PlanOptions::default());
         let MavMessage::MISSION_ITEM_INT(first) =
-            mission_item_for_request(0, &wps, 1).expect("seq 0")
+            mission_item_for_request(0, &items, 1).expect("seq 0")
         else {
             panic!("expected MISSION_ITEM_INT");
         };
         let MavMessage::MISSION_ITEM_INT(second) =
-            mission_item_for_request(1, &wps, 1).expect("seq 1")
+            mission_item_for_request(1, &items, 1).expect("seq 1")
         else {
             panic!("expected MISSION_ITEM_INT");
         };
         assert_eq!(first.current, 1);
         assert_eq!(second.current, 0);
         // Out-of-range seq is rejected
-        assert!(mission_item_for_request(2, &wps, 1).is_none());
+        assert!(mission_item_for_request(2, &items, 1).is_none());
+    }
+
+    #[test]
+    fn plan_items_prepends_takeoff_and_appends_rtl() {
+        let wps = vec![sample_wp(), sample_wp()];
+        let items = plan_items(
+            &wps,
+            PlanOptions {
+                takeoff: true,
+                rtl: true,
+            },
+        );
+        assert_eq!(items.len(), 4);
+        assert!(matches!(items[0], PlannedItem::Takeoff(_)));
+        assert!(matches!(items[1], PlannedItem::Waypoint(_)));
+        assert!(matches!(items[2], PlannedItem::Waypoint(_)));
+        assert!(matches!(items[3], PlannedItem::Rtl));
+
+        // Empty plan never invents takeoff/RTL
+        assert!(
+            plan_items(
+                &[],
+                PlanOptions {
+                    takeoff: true,
+                    rtl: true
+                }
+            )
+            .is_empty()
+        );
+
+        // Options off → plain waypoints only
+        assert_eq!(plan_items(&wps, PlanOptions::default()).len(), 2);
+    }
+
+    #[test]
+    fn takeoff_and_rtl_encode_expected_commands() {
+        let wps = vec![sample_wp()];
+        let items = plan_items(
+            &wps,
+            PlanOptions {
+                takeoff: true,
+                rtl: true,
+            },
+        );
+        let MavMessage::MISSION_ITEM_INT(to) = mission_item_int_for(&items[0], 0, 1, true) else {
+            panic!("expected MISSION_ITEM_INT takeoff");
+        };
+        assert_eq!(to.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
+        assert_eq!(to.x, 473_977_420);
+        assert_eq!(to.y, 85_455_940);
+        assert!((to.z - 50.0).abs() < f32::EPSILON);
+
+        let MavMessage::MISSION_ITEM_INT(rtl) = mission_item_int_for(&items[2], 2, 1, false) else {
+            panic!("expected MISSION_ITEM_INT rtl");
+        };
+        assert_eq!(rtl.command, MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH);
+        assert_eq!(rtl.x, 0);
+        assert_eq!(rtl.y, 0);
+        assert_eq!(rtl.z, 0.0);
+    }
+
+    #[test]
+    fn mission_start_is_command_long_with_first_seq() {
+        let MavMessage::COMMAND_LONG(msg) = mission_start_message(1, 0) else {
+            panic!("expected COMMAND_LONG");
+        };
+        assert_eq!(msg.command, MavCmd::MAV_CMD_MISSION_START);
+        assert_eq!(msg.param1, 0.0);
+        assert_eq!(msg.param2, 0.0);
+        assert_eq!(msg.target_system, 1);
+        assert_eq!(msg.target_component, 0);
+
+        let start = MavCmd::MAV_CMD_MISSION_START as u16;
+        assert_eq!(
+            mission_start_result_from_ack(start, MavResult::MAV_RESULT_ACCEPTED as u8),
+            Some(MissionResult::Accepted)
+        );
+        assert_eq!(
+            mission_start_result_from_ack(start, MavResult::MAV_RESULT_DENIED as u8),
+            Some(MissionResult::Denied)
+        );
+        assert_eq!(
+            mission_start_result_from_ack(start, MavResult::MAV_RESULT_FAILED as u8),
+            Some(MissionResult::Failed)
+        );
+        // Different command → not ours
+        assert_eq!(mission_start_result_from_ack(16, 0), None);
     }
 
     #[test]
