@@ -3,8 +3,8 @@ use crate::mavlink::{
 };
 use crate::telemetry::{
     Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
-    armed_from_base_mode, flight_mode_from_custom_mode, flight_mode_label, link_state, push_sample,
-    stale_marker, valid_gps,
+    armed_from_base_mode, battery_remaining_pct, battery_voltage_v, flight_mode_from_custom_mode,
+    flight_mode_label, link_state, push_sample, stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -132,11 +132,21 @@ impl GcsApp {
                     self.telemetry.yaw_deg = yaw_deg;
                     self.telemetry.last_attitude = Some(event.received_at);
                 }
-                TelemetryEvent::Position { lat, lon, alt_m } => {
+                TelemetryEvent::Position {
+                    lat,
+                    lon,
+                    alt_m,
+                    vx_mps,
+                    vy_mps,
+                    vz_mps,
+                } => {
                     if valid_gps(lat, lon) {
                         self.telemetry.lat = lat;
                         self.telemetry.lon = lon;
                         self.telemetry.alt_m = alt_m;
+                        self.telemetry.vx_mps = vx_mps;
+                        self.telemetry.vy_mps = vy_mps;
+                        self.telemetry.vz_mps = vz_mps;
                         self.telemetry.last_position = Some(event.received_at);
                         // Follow the vehicle exactly once, on the first valid fix, so the
                         // user can pan freely afterwards until they press Recenter.
@@ -147,6 +157,16 @@ impl GcsApp {
                         let time = self.started.elapsed().as_secs_f64();
                         push_sample(&mut self.altitude, time, alt_m);
                     }
+                }
+                TelemetryEvent::Battery {
+                    voltage_mv,
+                    remaining_pct,
+                    current_ca,
+                } => {
+                    self.telemetry.battery_voltage_mv = Some(voltage_mv);
+                    self.telemetry.battery_remaining_pct = Some(remaining_pct);
+                    self.telemetry.battery_current_ca = Some(current_ca);
+                    self.telemetry.last_battery = Some(event.received_at);
                 }
                 TelemetryEvent::Transport(transport) => match transport {
                     TransportEvent::Connecting => self.transport = TransportState::Connecting,
@@ -394,6 +414,7 @@ impl eframe::App for GcsApp {
                 let now = Instant::now();
                 let att_mark = stale_marker(self.telemetry.last_attitude, now);
                 let pos_mark = stale_marker(self.telemetry.last_position, now);
+                let bat_mark = stale_marker(self.telemetry.last_battery, now);
                 let t = &self.telemetry;
                 ui.label(format!("Roll:  {:.1}°{att_mark}", t.roll_deg));
                 ui.label(format!("Pitch: {:.1}°{att_mark}", t.pitch_deg));
@@ -402,6 +423,42 @@ impl eframe::App for GcsApp {
                 ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
                 ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
                 ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
+                // Ground speeds from GLOBAL_POSITION_INT (m/s, N/E/D)
+                match (t.vx_mps, t.vy_mps, t.vz_mps) {
+                    (Some(vx), Some(vy), Some(vz)) => {
+                        let gs = (vx * vx + vy * vy).sqrt();
+                        ui.label(format!("Speed: gs {:.2} m/s  vz {vz:+.2}{pos_mark}", gs));
+                        ui.label(format!("  Vn {vx:+.2}  Ve {vy:+.2} m/s"));
+                    }
+                    _ => {
+                        ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
+                    }
+                }
+                // Battery from SYS_STATUS (observed PX4: 16200 mV / 100 %)
+                match (
+                    t.battery_voltage_mv.and_then(battery_voltage_v),
+                    t.battery_remaining_pct.and_then(battery_remaining_pct),
+                ) {
+                    (Some(v), Some(p)) => {
+                        ui.label(format!("Batt: {v:.1} V ({p}%){bat_mark}"));
+                    }
+                    (Some(v), None) => {
+                        ui.label(format!("Batt: {v:.1} V (UNKNOWN%){bat_mark}"));
+                    }
+                    (None, Some(p)) => {
+                        ui.label(format!("Batt: UNKNOWN V ({p}%){bat_mark}"));
+                    }
+                    (None, None) => {
+                        if t.last_battery.is_some() {
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                format!("Batt: UNKNOWN (raw sentinels){bat_mark}"),
+                            );
+                        } else {
+                            ui.colored_label(egui::Color32::GRAY, "Batt: UNKNOWN");
+                        }
+                    }
+                }
 
                 ui.separator();
                 ui.label("Altitude AMSL (m), last 60 s");

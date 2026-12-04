@@ -306,7 +306,10 @@ mod tests {
             Event::now(TelemetryEvent::Position {
                 lat: 1.0,
                 lon: 2.0,
-                alt_m: 3.0
+                alt_m: 3.0,
+                vx_mps: None,
+                vy_mps: None,
+                vz_mps: None,
             }),
             &stats
         ));

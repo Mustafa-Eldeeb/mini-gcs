@@ -119,6 +119,22 @@ pub enum TelemetryEvent {
         lat: f64,
         lon: f64,
         alt_m: f64,
+        // Ground speeds from GLOBAL_POSITION_INT, m/s (N/E/D). None = not in this log.
+        #[serde(default)]
+        vx_mps: Option<f32>,
+        #[serde(default)]
+        vy_mps: Option<f32>,
+        #[serde(default)]
+        vz_mps: Option<f32>,
+    },
+    // SYS_STATUS battery snapshot (raw MAVLink units preserved for honesty)
+    Battery {
+        // millivolts; u16::MAX = not sent by autopilot
+        voltage_mv: u16,
+        // percent remaining; -1 = not sent
+        remaining_pct: i8,
+        // centiamps (10 mA); -1 = not sent
+        current_ca: i16,
     },
     // COMMAND_ACK as raw ids so the event stays serde-friendly without mavlink derives
     CommandAck {
@@ -161,6 +177,17 @@ enum FullEvent {
         lat: f64,
         lon: f64,
         alt_m: f64,
+        #[serde(default)]
+        vx_mps: Option<f32>,
+        #[serde(default)]
+        vy_mps: Option<f32>,
+        #[serde(default)]
+        vz_mps: Option<f32>,
+    },
+    Battery {
+        voltage_mv: u16,
+        remaining_pct: i8,
+        current_ca: i16,
     },
     CommandAck {
         command: u16,
@@ -189,7 +216,30 @@ impl From<FullEvent> for TelemetryEvent {
                 pitch_deg,
                 yaw_deg,
             },
-            FullEvent::Position { lat, lon, alt_m } => TelemetryEvent::Position { lat, lon, alt_m },
+            FullEvent::Position {
+                lat,
+                lon,
+                alt_m,
+                vx_mps,
+                vy_mps,
+                vz_mps,
+            } => TelemetryEvent::Position {
+                lat,
+                lon,
+                alt_m,
+                vx_mps,
+                vy_mps,
+                vz_mps,
+            },
+            FullEvent::Battery {
+                voltage_mv,
+                remaining_pct,
+                current_ca,
+            } => TelemetryEvent::Battery {
+                voltage_mv,
+                remaining_pct,
+                current_ca,
+            },
             FullEvent::CommandAck { command, result } => {
                 TelemetryEvent::CommandAck { command, result }
             }
@@ -333,12 +383,41 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
             lat: p.lat as f64 / 1e7,
             lon: p.lon as f64 / 1e7,
             alt_m: p.alt as f64 / 1000.0,
+            // MAVLink: cm/s → m/s (observed idle: vx=-4 → -0.04 m/s)
+            vx_mps: Some(p.vx as f32 / 100.0),
+            vy_mps: Some(p.vy as f32 / 100.0),
+            vz_mps: Some(p.vz as f32 / 100.0),
+        }),
+        MavMessage::SYS_STATUS(s) => Some(TelemetryEvent::Battery {
+            voltage_mv: s.voltage_battery,
+            remaining_pct: s.battery_remaining,
+            current_ca: s.current_battery,
         }),
         MavMessage::COMMAND_ACK(a) => Some(TelemetryEvent::CommandAck {
             command: a.command as u16,
             result: a.result as u8,
         }),
         _ => None,
+    }
+}
+
+// Battery voltage in volts; None when the autopilot did not send one (UINT16_MAX).
+// Observed live on PX4 SITL: voltage_mv=16200 → 16.2 V.
+pub fn battery_voltage_v(voltage_mv: u16) -> Option<f32> {
+    if voltage_mv == u16::MAX {
+        None
+    } else {
+        Some(voltage_mv as f32 / 1000.0)
+    }
+}
+
+// Battery remaining percent; None when the autopilot sent -1.
+// Observed live on PX4 SITL: remaining_pct=100.
+pub fn battery_remaining_pct(remaining_pct: i8) -> Option<i8> {
+    if remaining_pct < 0 {
+        None
+    } else {
+        Some(remaining_pct)
     }
 }
 
@@ -384,11 +463,20 @@ pub struct Telemetry {
     pub lat: f64,
     pub lon: f64,
     pub alt_m: f64,
+    // Ground speeds m/s (N/E/D) from GLOBAL_POSITION_INT
+    pub vx_mps: Option<f32>,
+    pub vy_mps: Option<f32>,
+    pub vz_mps: Option<f32>,
+    // Battery from SYS_STATUS (None = never seen / unknown)
+    pub battery_voltage_mv: Option<u16>,
+    pub battery_remaining_pct: Option<i8>,
+    pub battery_current_ca: Option<i16>,
     // True once at least one valid GPS position fix has been received
     pub has_fix: bool,
     // Arrival times used to flag stale attitude / position in the UI
     pub last_attitude: Option<Instant>,
     pub last_position: Option<Instant>,
+    pub last_battery: Option<Instant>,
 }
 
 // Age label for a telemetry field: empty when fresh or never seen
@@ -569,12 +657,92 @@ mod tests {
                 alt: 488_000,     // 488.0 m AMSL
                 ..Default::default()
             });
-        let Some(TelemetryEvent::Position { lat, lon, alt_m }) = parse(1, msg) else {
+        let Some(TelemetryEvent::Position {
+            lat,
+            lon,
+            alt_m,
+            vx_mps,
+            ..
+        }) = parse(1, msg)
+        else {
             panic!("expected position");
         };
         assert!((lat - 47.397742).abs() < 1e-6);
         assert!((lon - 8.545594).abs() < 1e-6);
         assert!((alt_m - 488.0).abs() < 1e-6);
+        // Default GLOBAL_POSITION_INT has vx=0 → 0.0 m/s (Some, not None)
+        assert_eq!(vx_mps, Some(0.0));
+    }
+
+    #[test]
+    fn global_position_int_speeds_scale_cm_s_to_m_s() {
+        // Observed idle on PX4 SITL: vx=-4 cm/s → -0.04 m/s
+        let msg =
+            MavMessage::GLOBAL_POSITION_INT(mavlink::dialects::common::GLOBAL_POSITION_INT_DATA {
+                lat: 473_977_427,
+                lon: 85_455_938,
+                alt: 489_422,
+                vx: -4,
+                vy: 0,
+                vz: 0,
+                ..Default::default()
+            });
+        let Some(TelemetryEvent::Position {
+            vx_mps,
+            vy_mps,
+            vz_mps,
+            ..
+        }) = parse(1, msg)
+        else {
+            panic!("expected position");
+        };
+        assert!((vx_mps.unwrap() - (-0.04)).abs() < 1e-6);
+        assert!((vy_mps.unwrap() - 0.0).abs() < 1e-6);
+        assert!((vz_mps.unwrap() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sys_status_battery_scales_and_honours_unknown_sentinels() {
+        // Observed live on PX4 SITL
+        let msg = MavMessage::SYS_STATUS(mavlink::dialects::common::SYS_STATUS_DATA {
+            voltage_battery: 16200, // 16.2 V
+            current_battery: -1,    // not sent
+            battery_remaining: 100,
+            ..Default::default()
+        });
+        assert_eq!(
+            parse(1, msg),
+            Some(TelemetryEvent::Battery {
+                voltage_mv: 16200,
+                remaining_pct: 100,
+                current_ca: -1,
+            })
+        );
+        assert_eq!(battery_voltage_v(16200), Some(16.2));
+        assert_eq!(battery_voltage_v(u16::MAX), None);
+        assert_eq!(battery_remaining_pct(100), Some(100));
+        assert_eq!(battery_remaining_pct(-1), None);
+    }
+
+    #[test]
+    fn position_without_speed_fields_still_loads_from_old_logs() {
+        // Pre-speed logs: {"Position":{"lat":..,"lon":..,"alt_m":..}}
+        let old = r#"{"t_ms":8,"kind":{"Position":{"lat":47.3,"lon":8.5,"alt_m":489.0}}}"#;
+        let record: crate::logging::LogRecord = serde_json::from_str(old).expect("old position");
+        let TelemetryEvent::Position {
+            lat,
+            vx_mps,
+            vy_mps,
+            vz_mps,
+            ..
+        } = record.kind
+        else {
+            panic!("expected position");
+        };
+        assert!((lat - 47.3).abs() < 1e-9);
+        assert_eq!(vx_mps, None);
+        assert_eq!(vy_mps, None);
+        assert_eq!(vz_mps, None);
     }
 
     #[test]

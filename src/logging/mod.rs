@@ -169,6 +169,9 @@ mod tests {
                 lat: 47.397742,
                 lon: 8.545594,
                 alt_m: 488.0,
+                vx_mps: None,
+                vy_mps: None,
+                vz_mps: None,
             },
         };
         let line = serde_json::to_string(&original).expect("serialize");
@@ -251,6 +254,9 @@ mod tests {
                     lat: 1.0,
                     lon: 2.0,
                     alt_m: 3.0,
+                    vx_mps: None,
+                    vy_mps: None,
+                    vz_mps: None,
                 },
             },
         ];
