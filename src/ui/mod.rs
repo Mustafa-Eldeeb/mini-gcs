@@ -213,6 +213,8 @@ enum MissionPhase {
     // Vehicle is pulling items; `sent` = number of MISSION_ITEM_INT answered so far
     Transferring { sent_at: Instant, sent: u16 },
     Result(MissionResult),
+    // Upload clicked with zero waypoints — surface why nothing was sent
+    NoPlan,
 }
 
 // MAV_CMD_MISSION_START flow (after a successful upload)
@@ -489,6 +491,9 @@ impl GcsApp {
     // Start a mission upload: MISSION_COUNT first, then answer MISSION_REQUEST*.
     fn start_mission_upload(&mut self) {
         if self.waypoints.is_empty() {
+            // Empty plan: do not send MISSION_COUNT 0 (that would clear the
+            // vehicle mission). Tell the operator why nothing happened.
+            self.mission_phase = MissionPhase::NoPlan;
             return;
         }
         let Some(sysid) = self.vehicle.load() else {
@@ -552,7 +557,7 @@ impl GcsApp {
             MissionPhase::CountSent { sent_at } | MissionPhase::Transferring { sent_at, .. } => {
                 sent_at
             }
-            MissionPhase::Idle | MissionPhase::Result(_) => {
+            MissionPhase::Idle | MissionPhase::Result(_) | MissionPhase::NoPlan => {
                 if let StartPhase::Waiting { sent_at } = self.start_phase {
                     sent_at
                 } else {
@@ -802,6 +807,12 @@ impl GcsApp {
                     }
                 };
                 ui.colored_label(color, text);
+            }
+            MissionPhase::NoPlan => {
+                ui.colored_label(
+                    egui::Color32::RED,
+                    "Mission: no waypoints — enable Plan and left-click the map",
+                );
             }
             MissionPhase::Idle => {}
         }
