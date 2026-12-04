@@ -105,9 +105,10 @@ pub fn mission_item_int_for(
     target_system: u8,
     current: bool,
 ) -> MavMessage {
-    let (command, x, y, z, param3) = match item {
+    let (command, frame, x, y, z, param3) = match item {
         PlannedItem::Takeoff(wp) => (
             MavCmd::MAV_CMD_NAV_TAKEOFF,
+            MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
             (wp.lat * 1e7).round() as i32,
             (wp.lon * 1e7).round() as i32,
             wp.alt_m,
@@ -115,12 +116,22 @@ pub fn mission_item_int_for(
         ),
         PlannedItem::Waypoint(wp) => (
             MavCmd::MAV_CMD_NAV_WAYPOINT,
+            MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
             (wp.lat * 1e7).round() as i32,
             (wp.lon * 1e7).round() as i32,
             wp.alt_m,
             0.0, // pass radius
         ),
-        PlannedItem::Rtl => (MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0.0, 0.0),
+        // PX4 rejects RTL under GLOBAL_RELATIVE_ALT with x=0 (INVALID_PARAM5_X);
+        // MAV_FRAME_MISSION marks coords unused.
+        PlannedItem::Rtl => (
+            MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH,
+            MavFrame::MAV_FRAME_MISSION,
+            0,
+            0,
+            0.0,
+            0.0,
+        ),
     };
     MavMessage::MISSION_ITEM_INT(MISSION_ITEM_INT_DATA {
         param1: 0.0, // hold time / pitch (unused)
@@ -134,7 +145,7 @@ pub fn mission_item_int_for(
         command,
         target_system,
         target_component: 0,
-        frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT,
+        frame,
         current: u8::from(current),
         autocontinue: 1,
     })
@@ -324,6 +335,9 @@ mod tests {
             panic!("expected MISSION_ITEM_INT rtl");
         };
         assert_eq!(rtl.command, MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH);
+        // PX4 rejects RTL under GLOBAL_RELATIVE_ALT with x=0 (INVALID_PARAM5_X);
+        // MAV_FRAME_MISSION marks coords unused.
+        assert_eq!(rtl.frame, MavFrame::MAV_FRAME_MISSION);
         assert_eq!(rtl.x, 0);
         assert_eq!(rtl.y, 0);
         assert_eq!(rtl.z, 0.0);
