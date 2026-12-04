@@ -7,7 +7,7 @@ use logging::LogWriter;
 use mavlink::{CHANNEL_CAPACITY, CliArgs, SharedConn, parse_cli, spawn_receiver, spawn_sender};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use telemetry::Stats;
+use telemetry::{Stats, VehicleId};
 use ui::GcsApp;
 
 fn main() -> eframe::Result<()> {
@@ -17,6 +17,7 @@ fn main() -> eframe::Result<()> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let stats = Arc::new(Stats::default());
     let shared = Arc::new(SharedConn::default());
+    let vehicle = Arc::new(VehicleId::default());
 
     let replay_mode = replay.is_some();
     if let Some(path) = replay {
@@ -29,10 +30,11 @@ fn main() -> eframe::Result<()> {
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
+            Arc::clone(&vehicle),
             endpoint,
             log,
         );
-        spawn_sender(shared, tx, Arc::clone(&stats));
+        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
     }
 
     eframe::run_native(
@@ -44,6 +46,8 @@ fn main() -> eframe::Result<()> {
                 stats,
                 cc.egui_ctx.clone(),
                 replay_mode,
+                shared,
+                vehicle,
             )))
         }),
     )
@@ -52,6 +56,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mavlink::ArmResult;
     use std::thread;
     use std::time::{Duration, Instant};
     use telemetry::{Event, LinkState, TelemetryEvent, TransportEvent, TransportState, link_state};
@@ -160,12 +165,14 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
+        let vehicle = Arc::new(VehicleId::default());
         let rx_before = px4_gcs_rx_count();
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
+            Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             None,
         );
@@ -251,6 +258,92 @@ mod tests {
         );
     }
 
+    // Sends ARM then DISARM to PX4 SITL and waits for a real COMMAND_ACK.
+    #[test]
+    #[ignore = "requires running docker container px4-sitl (--network host)"]
+    fn px4_sitl_arm_command_ack() {
+        use crate::mavlink::{arm_disarm_message, arm_result_from_ack, send_message};
+
+        assert!(
+            container_running("px4-sitl"),
+            "start PX4 first: docker run -d --network host --name px4-sitl px4io/px4-sitl:latest"
+        );
+
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        let vehicle = Arc::new(telemetry::VehicleId::default());
+
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            Arc::clone(&vehicle),
+            "udpout:127.0.0.1:18570".to_string(),
+            None,
+        );
+        spawn_sender(Arc::clone(&shared), tx, Arc::clone(&stats));
+
+        // Wait until we know the vehicle sysid from a heartbeat
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while vehicle.load().is_none() && Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev.kind, TelemetryEvent::Heartbeat) {
+                    // sysid is stored by the receiver; just keep draining
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sysid = vehicle
+            .load()
+            .expect("no vehicle heartbeat before arm test");
+        let target = u8::try_from(sysid).expect("sysid fits u8");
+        println!("PX4 sysid = {target}");
+
+        // Helper: send arm/disarm and wait for matching COMMAND_ACK
+        let try_arm = |arm: bool| -> Option<ArmResult> {
+            let msg = arm_disarm_message(arm, target);
+            send_message(&shared, &msg).expect("send arm command");
+            let wait = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < wait {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ev) => {
+                        if let TelemetryEvent::CommandAck { command, result } = ev.kind
+                            && let Some(r) = arm_result_from_ack(command, result)
+                        {
+                            return Some(r);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            Some(ArmResult::TimedOut)
+        };
+
+        // PX4 SITL usually accepts arm once the system is up; report whatever it says.
+        let arm_result = try_arm(true);
+        println!("ARM ack result: {arm_result:?}");
+        assert!(
+            matches!(
+                arm_result,
+                Some(ArmResult::Accepted | ArmResult::Denied | ArmResult::Failed)
+            ),
+            "expected a real ACK, got {arm_result:?}"
+        );
+
+        // Always try to leave the vehicle disarmed
+        let disarm_result = try_arm(false);
+        println!("DISARM ack result: {disarm_result:?}");
+        assert!(
+            matches!(
+                disarm_result,
+                Some(ArmResult::Accepted | ArmResult::Denied | ArmResult::Failed)
+            ),
+            "expected a real ACK, got {disarm_result:?}"
+        );
+    }
+
     // Records samples/flight-sample.jsonl (~30 s of live PX4 traffic) for the repo.
     #[test]
     #[ignore = "records samples/flight-sample.jsonl; needs docker px4-sitl"]
@@ -262,10 +355,12 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
+        let vehicle = Arc::new(VehicleId::default());
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
+            Arc::clone(&vehicle),
             "udpout:127.0.0.1:18570".to_string(),
             Some(log),
         );

@@ -1,6 +1,9 @@
+use crate::mavlink::{
+    ArmResult, SharedConn, ack_timed_out, arm_disarm_message, arm_result_from_ack, send_message,
+};
 use crate::telemetry::{
-    Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, link_state,
-    push_sample, stale_marker, valid_gps,
+    Event, LinkState, Stats, Telemetry, TelemetryEvent, TransportEvent, TransportState, VehicleId,
+    link_state, push_sample, stale_marker, valid_gps,
 };
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
@@ -28,6 +31,18 @@ fn draw_vehicle(painter: &egui::Painter, center: egui::Pos2, heading_deg: f32) {
     ));
 }
 
+// Arm/disarm UI flow: idle → confirmation dialog → waiting for ACK → result
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ArmPhase {
+    Idle,
+    // true = arm, false = disarm; dialog is open
+    Confirm(bool),
+    // Command sent, waiting for COMMAND_ACK
+    Waiting { arm: bool, sent_at: Instant },
+    // Terminal display until the user starts something new
+    Result { arm: bool, result: ArmResult },
+}
+
 pub struct GcsApp {
     rx: mpsc::Receiver<Event>,
     stats: Arc<Stats>,
@@ -48,6 +63,11 @@ pub struct GcsApp {
     msg_per_sec: f64,
     // True when events come from --replay instead of a live MAVLink link
     replay: bool,
+    // Live link shared with the receiver for sending commands from the UI
+    shared: Arc<SharedConn>,
+    // Vehicle system id learned from heartbeats (command target)
+    vehicle: Arc<VehicleId>,
+    arm_phase: ArmPhase,
 }
 
 impl GcsApp {
@@ -56,6 +76,8 @@ impl GcsApp {
         stats: Arc<Stats>,
         ctx: egui::Context,
         replay: bool,
+        shared: Arc<SharedConn>,
+        vehicle: Arc<VehicleId>,
     ) -> Self {
         Self {
             rx,
@@ -73,6 +95,9 @@ impl GcsApp {
             rate_last_total: 0,
             msg_per_sec: 0.0,
             replay,
+            shared,
+            vehicle,
+            arm_phase: ArmPhase::Idle,
         }
     }
 
@@ -122,6 +147,140 @@ impl GcsApp {
                     }
                 },
                 TelemetryEvent::TxError(error) => self.tx_error = error,
+                TelemetryEvent::CommandAck { command, result } => {
+                    if let Some(arm_result) = arm_result_from_ack(command, result)
+                        && let ArmPhase::Waiting { arm, .. } = self.arm_phase
+                    {
+                        self.arm_phase = ArmPhase::Result {
+                            arm,
+                            result: arm_result,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Send ARM/DISARM once the confirmation dialog accepts
+    fn send_arm_command(&mut self, arm: bool) {
+        let Some(sysid) = self.vehicle.load() else {
+            self.arm_phase = ArmPhase::Result {
+                arm,
+                result: ArmResult::Failed,
+            };
+            return;
+        };
+        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
+        let msg = arm_disarm_message(arm, target);
+        match send_message(&self.shared, &msg) {
+            Ok(()) => {
+                self.arm_phase = ArmPhase::Waiting {
+                    arm,
+                    sent_at: Instant::now(),
+                };
+            }
+            Err(e) => {
+                self.tx_error = Some(format!("command send: {e}"));
+                self.arm_phase = ArmPhase::Result {
+                    arm,
+                    result: ArmResult::Failed,
+                };
+            }
+        }
+    }
+
+    // Promote Waiting → TimedOut when no ACK arrived in time
+    fn check_arm_timeout(&mut self) {
+        if let ArmPhase::Waiting { arm, sent_at } = self.arm_phase
+            && ack_timed_out(sent_at, Instant::now())
+        {
+            self.arm_phase = ArmPhase::Result {
+                arm,
+                result: ArmResult::TimedOut,
+            };
+        }
+    }
+
+    // Confirmation dialog + result line (called from the left panel)
+    fn show_arm_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
+        self.check_arm_timeout();
+
+        let can_command = link == LinkState::Connected && !self.replay;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(can_command, |ui| {
+                if ui.button("Arm").clicked() {
+                    self.arm_phase = ArmPhase::Confirm(true);
+                }
+                if ui.button("Disarm").clicked() {
+                    self.arm_phase = ArmPhase::Confirm(false);
+                }
+            });
+        });
+        if !can_command && self.replay {
+            ui.label("Commands disabled in replay");
+        }
+
+        // Result / progress line
+        match self.arm_phase {
+            ArmPhase::Waiting { arm, .. } => {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Waiting for {} ACK…", if arm { "ARM" } else { "DISARM" }),
+                );
+            }
+            ArmPhase::Result { arm, result } => {
+                let what = if arm { "Arm" } else { "Disarm" };
+                let (color, text) = match result {
+                    ArmResult::Accepted => (egui::Color32::GREEN, format!("{what}: accepted")),
+                    ArmResult::Denied => (egui::Color32::RED, format!("{what}: denied")),
+                    ArmResult::Failed => (egui::Color32::RED, format!("{what}: failed")),
+                    ArmResult::TimedOut => (egui::Color32::YELLOW, format!("{what}: timeout")),
+                };
+                ui.colored_label(color, text);
+            }
+            _ => {}
+        }
+
+        // Modal-style confirmation (egui Window on the shared context)
+        if let ArmPhase::Confirm(arm) = self.arm_phase {
+            let mut open = true;
+            let mut confirmed = false;
+            let title = if arm {
+                "Arm vehicle?"
+            } else {
+                "Disarm vehicle?"
+            };
+            let response = egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(if arm {
+                        "Send MAV_CMD_COMPONENT_ARM_DISARM (arm)?"
+                    } else {
+                        "Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?"
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            confirmed = false;
+                            open = false;
+                        }
+                        if ui.button("Confirm").clicked() {
+                            confirmed = true;
+                            open = false;
+                        }
+                    });
+                });
+            // Window closed with the X (or Esc): treat as cancel
+            if let Some(inner) = response
+                && inner.response.clicked()
+            {
+                open = false;
+            }
+            if confirmed {
+                self.send_arm_command(arm);
+            } else if !open {
+                self.arm_phase = ArmPhase::Idle;
             }
         }
     }
@@ -180,6 +339,10 @@ impl eframe::App for GcsApp {
                     self.stats.dropped_attitude.load(Ordering::Relaxed),
                     self.stats.dropped_position.load(Ordering::Relaxed),
                 ));
+
+                ui.separator();
+                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
+                self.show_arm_ui(ui, link);
 
                 ui.separator();
                 let now = Instant::now();

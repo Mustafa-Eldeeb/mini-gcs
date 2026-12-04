@@ -1,7 +1,7 @@
 use mavlink::dialects::common::MavMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,6 +41,11 @@ pub enum TelemetryEvent {
         lat: f64,
         lon: f64,
         alt_m: f64,
+    },
+    // COMMAND_ACK as raw ids so the event stays serde-friendly without mavlink derives
+    CommandAck {
+        command: u16,
+        result: u8,
     },
     // Reports the state of the transport itself (socket / recv errors)
     Transport(TransportEvent),
@@ -121,6 +126,29 @@ impl Stats {
     }
 }
 
+// Vehicle system id learned from inbound heartbeats (0 = not seen yet).
+// Shared between the receiver thread and the UI for command targeting.
+#[derive(Default)]
+pub struct VehicleId {
+    pub sysid: AtomicU32,
+}
+
+impl VehicleId {
+    pub fn store_from_heartbeat(&self, sysid: u32) {
+        // Keep the first real vehicle id; ignore looped-back GCS frames and 0
+        if sysid != 0 && sysid != GCS_SYSTEM_ID as u32 && self.sysid.load(Ordering::Relaxed) == 0 {
+            self.sysid.store(sysid, Ordering::Relaxed);
+        }
+    }
+
+    pub fn load(&self) -> Option<u32> {
+        match self.sysid.load(Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+}
+
 // Converts one MAVLink message into a telemetry event. `sysid` is the
 // sender's system id from the frame header; our own GCS id is rejected so a
 // looped-back or forwarded copy of our heartbeat cannot fake a vehicle.
@@ -139,6 +167,10 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
             lat: p.lat as f64 / 1e7,
             lon: p.lon as f64 / 1e7,
             alt_m: p.alt as f64 / 1000.0,
+        }),
+        MavMessage::COMMAND_ACK(a) => Some(TelemetryEvent::CommandAck {
+            command: a.command as u16,
+            result: a.result as u8,
         }),
         _ => None,
     }
@@ -262,6 +294,42 @@ mod tests {
             panic!("expected position");
         };
         assert!(!valid_gps(lat, lon));
+    }
+
+    #[test]
+    fn command_ack_is_forwarded_as_raw_ids() {
+        let msg = MavMessage::COMMAND_ACK(mavlink::dialects::common::COMMAND_ACK_DATA {
+            command: mavlink::dialects::common::MavCmd::MAV_CMD_COMPONENT_ARM_DISARM,
+            result: mavlink::dialects::common::MavResult::MAV_RESULT_ACCEPTED,
+        });
+        assert_eq!(
+            parse(1, msg),
+            Some(TelemetryEvent::CommandAck {
+                command: 400,
+                result: 0
+            })
+        );
+        // Our own looped-back ACK must be ignored
+        let msg = MavMessage::COMMAND_ACK(mavlink::dialects::common::COMMAND_ACK_DATA {
+            command: mavlink::dialects::common::MavCmd::MAV_CMD_COMPONENT_ARM_DISARM,
+            result: mavlink::dialects::common::MavResult::MAV_RESULT_ACCEPTED,
+        });
+        assert_eq!(parse(GCS_SYSTEM_ID as u32, msg), None);
+    }
+
+    #[test]
+    fn vehicle_id_ignores_gcs_and_zero() {
+        let v = VehicleId::default();
+        assert_eq!(v.load(), None);
+        v.store_from_heartbeat(0);
+        assert_eq!(v.load(), None);
+        v.store_from_heartbeat(GCS_SYSTEM_ID as u32);
+        assert_eq!(v.load(), None);
+        v.store_from_heartbeat(1);
+        assert_eq!(v.load(), Some(1));
+        // First real id stays stable
+        v.store_from_heartbeat(2);
+        assert_eq!(v.load(), Some(1));
     }
 
     #[test]

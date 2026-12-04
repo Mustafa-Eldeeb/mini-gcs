@@ -1,6 +1,10 @@
+mod command;
+
+pub use command::{ArmResult, ack_timed_out, arm_disarm_message, arm_result_from_ack};
+
 use crate::logging::LogWriter;
 use crate::telemetry::{
-    Event, GCS_SYSTEM_ID, Stats, TelemetryEvent, TransportEvent, backoff_delay, parse,
+    Event, GCS_SYSTEM_ID, Stats, TelemetryEvent, TransportEvent, VehicleId, backoff_delay, parse,
 };
 use mavlink::MavConnection;
 use mavlink::dialects::common::{
@@ -75,6 +79,21 @@ pub struct MavlinkSender {
     stats: Arc<Stats>,
 }
 
+// Thin transport helper: send any message on the current connection (UI commands)
+pub fn send_message(shared: &SharedConn, msg: &MavMessage) -> Result<(), String> {
+    let Some(conn) = shared.get() else {
+        return Err("no connection".to_string());
+    };
+    let header = mavlink::MavHeader {
+        system_id: GCS_SYSTEM_ID as u32,
+        component_id: GCS_COMPONENT_ID,
+        sequence: 0, // overwritten by the connection's sequence counter
+    };
+    conn.send(&header, msg)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+}
+
 impl MavlinkSender {
     fn send(&self, msg: &MavMessage) -> Result<usize, String> {
         let Some(conn) = self.shared.get() else {
@@ -133,6 +152,7 @@ pub fn spawn_receiver(
     tx: mpsc::SyncSender<Event>,
     stats: Arc<Stats>,
     shared: Arc<SharedConn>,
+    vehicle: Arc<VehicleId>,
     endpoint: String,
     mut log: Option<LogWriter>,
 ) {
@@ -182,9 +202,13 @@ pub fn spawn_receiver(
                             Ok((header, msg)) => {
                                 recv_errors = 0;
                                 stats.received.fetch_add(1, Ordering::Relaxed);
-                                let Some(kind) = parse(header.system_id, msg) else {
+                                let sysid = header.system_id;
+                                let Some(kind) = parse(sysid, msg) else {
                                     continue;
                                 };
+                                if matches!(kind, TelemetryEvent::Heartbeat) {
+                                    vehicle.store_from_heartbeat(sysid);
+                                }
                                 if !emit!(kind) {
                                     return;
                                 }
@@ -399,11 +423,13 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
+        let vehicle_id = Arc::new(VehicleId::default());
         let endpoint = format!("udpout:127.0.0.1:{port}");
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
+            Arc::clone(&vehicle_id),
             endpoint,
             None,
         );
