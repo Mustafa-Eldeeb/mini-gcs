@@ -21,6 +21,138 @@ fn heading_offset(heading_deg: f32, length: f32) -> egui::Vec2 {
     egui::vec2(sin * length, -cos * length)
 }
 
+// Pixels per degree of pitch on the artificial horizon (classic ~3 px/° at this size)
+const HORIZON_PX_PER_DEG: f32 = 2.5;
+
+// Horizon line geometry for the artificial horizon display.
+// Returns (dir_x, dir_y, up_x, up_y): unit direction along the horizon and the
+// unit "sky" direction, both already rotated by roll. Pitch only shifts the line
+// vertically (positive pitch = nose up = horizon lower on screen).
+// Observed convention matches ATTITUDE: roll + = right wing down.
+fn horizon_axes(roll_deg: f32) -> (f32, f32, f32, f32) {
+    let rad = roll_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    // Horizon direction after banking right: (cos, -sin) … roll 0 → (1, 0)
+    // Sky direction: perpendicular, roll 0 → (0, -1); roll +90 → (-1, 0)
+    (cos, -sin, -sin, -cos)
+}
+
+// Endpoints of the horizon segment of half-width `half_width` through `center`.
+fn horizon_endpoints(
+    center: egui::Pos2,
+    half_width: f32,
+    roll_deg: f32,
+    pitch_deg: f32,
+    px_per_deg: f32,
+) -> (egui::Pos2, egui::Pos2) {
+    let (dx, dy, _, _) = horizon_axes(roll_deg);
+    let y0 = center.y + pitch_deg * px_per_deg;
+    (
+        egui::Pos2::new(center.x - dx * half_width, y0 - dy * half_width),
+        egui::Pos2::new(center.x + dx * half_width, y0 + dy * half_width),
+    )
+}
+
+// Artificial horizon: sky/ground split by the attitude horizon, fixed aircraft symbol.
+// `fresh` greys the display when attitude is missing or stale.
+fn draw_artificial_horizon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    roll_deg: f32,
+    pitch_deg: f32,
+    fresh: bool,
+) {
+    let center = rect.center();
+    let radius = (rect.width().min(rect.height())) * 0.5 - 2.0;
+    if radius <= 1.0 {
+        return;
+    }
+    let sky = if fresh {
+        egui::Color32::from_rgb(70, 130, 180)
+    } else {
+        egui::Color32::from_rgb(90, 90, 90)
+    };
+    let ground = if fresh {
+        egui::Color32::from_rgb(139, 90, 43)
+    } else {
+        egui::Color32::from_rgb(70, 70, 70)
+    };
+    let (dx, dy, up_x, up_y) = horizon_axes(roll_deg);
+    let y0 = center.y + pitch_deg * HORIZON_PX_PER_DEG;
+    // Far endpoints so the two half-planes cover the whole clipped circle
+    let reach = radius * 4.0;
+    let l = egui::Pos2::new(center.x - dx * reach, y0 - dy * reach);
+    let r = egui::Pos2::new(center.x + dx * reach, y0 + dy * reach);
+    let sky_poly = vec![
+        l,
+        r,
+        egui::Pos2::new(r.x + up_x * reach, r.y + up_y * reach),
+        egui::Pos2::new(l.x + up_x * reach, l.y + up_y * reach),
+    ];
+    let ground_poly = vec![
+        l,
+        r,
+        egui::Pos2::new(r.x - up_x * reach, r.y - up_y * reach),
+        egui::Pos2::new(l.x - up_x * reach, l.y - up_y * reach),
+    ];
+
+    let clip = egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
+    let clipped = painter.with_clip_rect(clip.intersect(rect));
+    clipped.add(egui::Shape::convex_polygon(
+        sky_poly,
+        sky,
+        egui::Stroke::NONE,
+    ));
+    clipped.add(egui::Shape::convex_polygon(
+        ground_poly,
+        ground,
+        egui::Stroke::NONE,
+    ));
+    // Horizon line itself
+    let (hl, hr) = horizon_endpoints(center, radius, roll_deg, pitch_deg, HORIZON_PX_PER_DEG);
+    clipped.add(egui::Shape::line(
+        vec![hl, hr],
+        egui::Stroke::new(1.5, egui::Color32::WHITE),
+    ));
+    // Fixed aircraft symbol (yellow wings + dot) at display centre
+    let wing = radius * 0.45;
+    let stroke = egui::Stroke::new(2.5, egui::Color32::from_rgb(255, 220, 0));
+    clipped.add(egui::Shape::line(
+        vec![
+            egui::Pos2::new(center.x - wing, center.y),
+            egui::Pos2::new(center.x - radius * 0.15, center.y),
+        ],
+        stroke,
+    ));
+    clipped.add(egui::Shape::line(
+        vec![
+            egui::Pos2::new(center.x + radius * 0.15, center.y),
+            egui::Pos2::new(center.x + wing, center.y),
+        ],
+        stroke,
+    ));
+    clipped.add(egui::Shape::circle_filled(
+        center,
+        2.5,
+        egui::Color32::from_rgb(255, 220, 0),
+    ));
+    // Bezel
+    painter.add(egui::Shape::circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(2.0, egui::Color32::DARK_GRAY),
+    ));
+    if !fresh {
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            "ATT UNKNOWN",
+            egui::FontId::proportional(11.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+    }
+}
+
 fn draw_vehicle(painter: &egui::Painter, center: egui::Pos2, heading_deg: f32) {
     let nose = center + heading_offset(heading_deg, 18.0);
     let left = center + heading_offset(heading_deg - 140.0, 14.0);
@@ -444,8 +576,20 @@ impl eframe::App for GcsApp {
                 let pos_mark = stale_marker(self.telemetry.last_position, now);
                 let bat_mark = stale_marker(self.telemetry.last_battery, now);
                 let t = &self.telemetry;
-                ui.label(format!("Roll:  {:.1}°{att_mark}", t.roll_deg));
-                ui.label(format!("Pitch: {:.1}°{att_mark}", t.pitch_deg));
+                // Artificial horizon: only "fresh" once attitude has actually arrived
+                let att_fresh = self.telemetry.last_attitude.is_some() && att_mark.is_empty();
+                let (roll, pitch) = (t.roll_deg, t.pitch_deg);
+                let horizon_rect = {
+                    let side = 120.0f32;
+                    let size = egui::vec2(side, side);
+                    let pos = ui.available_rect_before_wrap().left_top()
+                        + egui::vec2(((ui.available_width() - side) * 0.5).max(0.0), 4.0);
+                    egui::Rect::from_min_size(pos, size)
+                };
+                ui.allocate_space(egui::vec2(0.0, 128.0));
+                draw_artificial_horizon(ui.painter(), horizon_rect, roll, pitch, att_fresh);
+                ui.label(format!("Roll:  {roll:.1}°{att_mark}"));
+                ui.label(format!("Pitch: {pitch:.1}°{att_mark}"));
                 ui.label(format!("Yaw:   {:.1}°{att_mark}", t.yaw_deg));
                 ui.separator();
                 ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
@@ -552,6 +696,47 @@ mod tests {
         assert!(north.x.abs() < 0.001 && (north.y + 10.0).abs() < 0.001);
         let east = heading_offset(90.0, 10.0);
         assert!((east.x - 10.0).abs() < 0.001 && east.y.abs() < 0.001);
+    }
+
+    #[test]
+    fn horizon_level_at_zero_attitude() {
+        let c = egui::Pos2::new(50.0, 50.0);
+        let (l, r) = horizon_endpoints(c, 40.0, 0.0, 0.0, 2.5);
+        assert!((l.y - 50.0).abs() < 0.001 && (r.y - 50.0).abs() < 0.001);
+        assert!((l.x - 10.0).abs() < 0.001 && (r.x - 90.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn horizon_pitch_shifts_down_for_nose_up() {
+        // +10° nose up → horizon 25 px lower at 2.5 px/°
+        let c = egui::Pos2::new(50.0, 50.0);
+        let (l, r) = horizon_endpoints(c, 40.0, 0.0, 10.0, 2.5);
+        assert!((l.y - 75.0).abs() < 0.001 && (r.y - 75.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn horizon_roll_puts_sky_on_the_left_when_banked_right() {
+        // +90° roll (right wing down): horizon vertical, sky direction points left
+        let (dx, dy, up_x, up_y) = horizon_axes(90.0);
+        assert!(dx.abs() < 0.001, "horizon dir x should be ~0, got {dx}");
+        assert!(
+            (dy + 1.0).abs() < 0.001,
+            "horizon dir y should be -1, got {dy}"
+        );
+        assert!(
+            (up_x + 1.0).abs() < 0.001,
+            "sky should point left, got {up_x}"
+        );
+        assert!(up_y.abs() < 0.001, "sky y should be ~0, got {up_y}");
+        // +30°: right side of horizon higher on screen (smaller y)
+        let c = egui::Pos2::new(50.0, 50.0);
+        let (l, r) = horizon_endpoints(c, 40.0, 30.0, 0.0, 2.5);
+        assert!(
+            r.y < l.y,
+            "right side should be higher when banked right: l.y={} r.y={}",
+            l.y,
+            r.y
+        );
     }
 
     #[test]
