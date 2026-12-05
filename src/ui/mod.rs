@@ -472,6 +472,17 @@ fn in_auto_mission(custom_mode: Option<u32>) -> bool {
     })
 }
 
+// Battery colour by remaining percent: green >50, yellow 20–50, red <20.
+// None (unknown / not sent) → gray. Pure — unit-tested thresholds.
+fn battery_color(pct: Option<i8>) -> egui::Color32 {
+    match pct {
+        Some(p) if p > 50 => egui::Color32::from_rgb(0, 230, 118),
+        Some(p) if p >= 20 => egui::Color32::YELLOW,
+        Some(_) => egui::Color32::RED,
+        None => egui::Color32::GRAY,
+    }
+}
+
 // Draws the planned mission path and numbered waypoint markers.
 fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
     if waypoints.is_empty() {
@@ -1367,6 +1378,25 @@ impl eframe::App for GcsApp {
                     ui.colored_label(egui::Color32::YELLOW, "REPLAY MODE");
                 }
 
+                // Battery first so a low pack is visible without scrolling
+                {
+                    let t = &self.telemetry;
+                    let bat_mark = stale_marker(t.last_battery, Instant::now());
+                    let volt = t.battery_voltage_mv.and_then(battery_voltage_v);
+                    let pct = t.battery_remaining_pct.and_then(battery_remaining_pct);
+                    let color = battery_color(pct);
+                    let text = match (volt, pct) {
+                        (Some(v), Some(p)) => format!("Batt: {v:.1} V ({p}%){bat_mark}"),
+                        (Some(v), None) => format!("Batt: {v:.1} V (UNKNOWN%){bat_mark}"),
+                        (None, Some(p)) => format!("Batt: UNKNOWN V ({p}%){bat_mark}"),
+                        (None, None) if t.last_battery.is_some() => {
+                            format!("Batt: UNKNOWN (raw sentinels){bat_mark}")
+                        }
+                        (None, None) => "Batt: UNKNOWN".to_string(),
+                    };
+                    ui.colored_label(color, text);
+                }
+
                 match link_state(self.last_heartbeat, &self.transport, Instant::now()) {
                     LinkState::Waiting => {
                         ui.colored_label(egui::Color32::GRAY, "Waiting for vehicle...")
@@ -1491,7 +1521,6 @@ impl eframe::App for GcsApp {
                 }
 
                 let t = &self.telemetry;
-                let bat_mark = stale_marker(t.last_battery, Instant::now());
                 // Artificial horizon: only "fresh" once attitude has actually arrived
                 let att_fresh = t.last_attitude.is_some() && att_mark.is_empty();
                 let (roll, pitch) = (t.roll_deg, t.pitch_deg);
@@ -1511,31 +1540,7 @@ impl eframe::App for GcsApp {
                 ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
                 ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
                 ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
-                // Battery from SYS_STATUS (observed PX4: 16200 mV / 100 %)
-                match (
-                    t.battery_voltage_mv.and_then(battery_voltage_v),
-                    t.battery_remaining_pct.and_then(battery_remaining_pct),
-                ) {
-                    (Some(v), Some(p)) => {
-                        ui.label(format!("Batt: {v:.1} V ({p}%){bat_mark}"));
-                    }
-                    (Some(v), None) => {
-                        ui.label(format!("Batt: {v:.1} V (UNKNOWN%){bat_mark}"));
-                    }
-                    (None, Some(p)) => {
-                        ui.label(format!("Batt: UNKNOWN V ({p}%){bat_mark}"));
-                    }
-                    (None, None) => {
-                        if t.last_battery.is_some() {
-                            ui.colored_label(
-                                egui::Color32::GRAY,
-                                format!("Batt: UNKNOWN (raw sentinels){bat_mark}"),
-                            );
-                        } else {
-                            ui.colored_label(egui::Color32::GRAY, "Batt: UNKNOWN");
-                        }
-                    }
-                }
+                // Battery moved to the top of the panel (item 3)
 
                 ui.separator();
                 ui.label("Altitude AMSL (m), last 60 s");
@@ -1687,6 +1692,24 @@ mod tests {
         let older = now - Duration::from_secs(7);
         let s2 = result_timestamp(older, now);
         assert_eq!(s2.len(), 8);
+    }
+
+    #[test]
+    fn battery_color_thresholds_match_operator_expectations() {
+        // >50 green, 20–50 yellow, <20 red, unknown gray
+        assert_eq!(
+            battery_color(Some(100)),
+            egui::Color32::from_rgb(0, 230, 118)
+        );
+        assert_eq!(
+            battery_color(Some(51)),
+            egui::Color32::from_rgb(0, 230, 118)
+        );
+        assert_eq!(battery_color(Some(50)), egui::Color32::YELLOW);
+        assert_eq!(battery_color(Some(20)), egui::Color32::YELLOW);
+        assert_eq!(battery_color(Some(19)), egui::Color32::RED);
+        assert_eq!(battery_color(Some(0)), egui::Color32::RED);
+        assert_eq!(battery_color(None), egui::Color32::GRAY);
     }
 
     #[test]
