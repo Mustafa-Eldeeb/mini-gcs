@@ -366,6 +366,98 @@ mod tests {
         );
     }
 
+    // Sends MAV_CMD_DO_SET_MODE (HOLD then RTL) to PX4 SITL and waits for COMMAND_ACK.
+    #[test]
+    #[ignore = "requires running docker container px4-sitl (--network host)"]
+    fn px4_sitl_safety_mode_ack() {
+        use crate::mavlink::{
+            ModeResult, SafetyMode, mode_result_from_ack, send_message, set_mode_message,
+        };
+
+        assert!(
+            container_running("px4-sitl"),
+            "start PX4 first: docker run -d --network host --name px4-sitl px4io/px4-sitl:latest"
+        );
+
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let stats = Arc::new(Stats::default());
+        let shared = Arc::new(SharedConn::default());
+        let vehicle = Arc::new(telemetry::VehicleId::default());
+        let latest = Arc::new(SharedLatest::default());
+
+        spawn_receiver(
+            tx.clone(),
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            Arc::clone(&vehicle),
+            "udpout:127.0.0.1:18570".to_string(),
+            None,
+            Arc::clone(&latest),
+        );
+        spawn_sender(
+            Arc::clone(&shared),
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while vehicle.load().is_none() && Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = ev;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let sysid = vehicle
+            .load()
+            .expect("no vehicle heartbeat before safety-mode test");
+        let target = u8::try_from(sysid).expect("sysid fits u8");
+        println!("PX4 sysid = {target}");
+
+        let try_mode = |mode: SafetyMode| -> Option<ModeResult> {
+            let msg = set_mode_message(mode, target);
+            send_message(&shared, &msg).expect("send DO_SET_MODE");
+            let wait = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < wait {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ev) => {
+                        if let TelemetryEvent::CommandAck { command, result } = ev.kind
+                            && let Some(r) = mode_result_from_ack(command, result)
+                        {
+                            return Some(r);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            Some(ModeResult::TimedOut)
+        };
+
+        let hold = try_mode(SafetyMode::Hold);
+        println!("HOLD (DO_SET_MODE) ack result: {hold:?}");
+        assert!(
+            matches!(
+                hold,
+                Some(ModeResult::Accepted | ModeResult::Denied | ModeResult::Failed)
+            ),
+            "expected a real ACK for HOLD, got {hold:?}"
+        );
+
+        let rtl = try_mode(SafetyMode::Rtl);
+        println!("RTL (DO_SET_MODE) ack result: {rtl:?}");
+        assert!(
+            matches!(
+                rtl,
+                Some(ModeResult::Accepted | ModeResult::Denied | ModeResult::Failed)
+            ),
+            "expected a real ACK for RTL, got {rtl:?}"
+        );
+
+        // Leave the vehicle in HOLD for any later probes
+        let _ = try_mode(SafetyMode::Hold);
+    }
+
     // Uploads a 2-waypoint mission to PX4 SITL and waits for a real MISSION_ACK.
     // Exercises MISSION_COUNT → MISSION_REQUEST_INT → MISSION_ITEM_INT → MISSION_ACK.
     #[test]

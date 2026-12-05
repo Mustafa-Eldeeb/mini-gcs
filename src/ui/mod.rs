@@ -1,9 +1,9 @@
 use crate::mavlink::{
-    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, PlanOptions, PlannedItem, SharedConn,
-    WP_REMOVE_RADIUS_PX, Waypoint, ack_timed_out, arm_disarm_message, arm_result_from_ack,
-    mission_count_message, mission_item_for_request, mission_result_from_ack,
-    mission_start_message, mission_start_result_from_ack, mission_timed_out,
-    nearest_waypoint_screen, plan_items, send_message,
+    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, ModeResult, PlanOptions, PlannedItem,
+    SafetyMode, SharedConn, WP_REMOVE_RADIUS_PX, Waypoint, ack_timed_out, arm_disarm_message,
+    arm_result_from_ack, mission_count_message, mission_item_for_request, mission_result_from_ack,
+    mission_start_message, mission_start_result_from_ack, mission_timed_out, mode_result_from_ack,
+    nearest_waypoint_screen, plan_items, send_message, set_mode_message,
 };
 use crate::navigation::{
     bearing_to_target_or_none, ground_track_deg, horizontal_speed_mps, mission_progress,
@@ -360,6 +360,21 @@ enum StartPhase {
     Result { result: MissionResult, at: Instant },
 }
 
+// HOLD / RTL safety mode flow (MAV_CMD_DO_SET_MODE → COMMAND_ACK)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ModePhase {
+    Idle,
+    Waiting {
+        mode: SafetyMode,
+        sent_at: Instant,
+    },
+    Result {
+        mode: SafetyMode,
+        result: ModeResult,
+        at: Instant,
+    },
+}
+
 // Independent direction readouts for the sidebar (None = unavailable/stale).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DirectionReadout {
@@ -536,6 +551,8 @@ pub struct GcsApp {
     mission_current: Option<u16>,
     // In-flight MAV_CMD_MISSION_START
     start_phase: StartPhase,
+    // In-flight HOLD / RTL safety mode change
+    mode_phase: ModePhase,
     // High-frequency Attitude/Position (latest-value slots, not the queue)
     latest: Arc<SharedLatest>,
     // Instant of the last latest-value sample applied (avoid re-apply each frame)
@@ -583,6 +600,7 @@ impl GcsApp {
             mission_phase: MissionPhase::Idle,
             mission_current: None,
             start_phase: StartPhase::Idle,
+            mode_phase: ModePhase::Idle,
             latest,
             applied_att: None,
             applied_pos: None,
@@ -696,6 +714,15 @@ impl GcsApp {
                 {
                     self.start_phase = StartPhase::Result {
                         result: start_result,
+                        at: Instant::now(),
+                    };
+                }
+                if let Some(mode_result) = mode_result_from_ack(command, result)
+                    && let ModePhase::Waiting { mode, .. } = self.mode_phase
+                {
+                    self.mode_phase = ModePhase::Result {
+                        mode,
+                        result: mode_result,
                         at: Instant::now(),
                     };
                 }
@@ -986,6 +1013,97 @@ impl GcsApp {
                 result: ArmResult::TimedOut,
                 at: Instant::now(),
             };
+        }
+    }
+
+    // Send MAV_CMD_DO_SET_MODE (HOLD / RTL) once the safety button is pressed.
+    fn send_mode_command(&mut self, mode: SafetyMode) {
+        let Some(sysid) = self.vehicle.load() else {
+            self.mode_phase = ModePhase::Result {
+                mode,
+                result: ModeResult::Failed,
+                at: Instant::now(),
+            };
+            return;
+        };
+        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
+        let msg = set_mode_message(mode, target);
+        match send_message(&self.shared, &msg) {
+            Ok(()) => {
+                self.mode_phase = ModePhase::Waiting {
+                    mode,
+                    sent_at: Instant::now(),
+                };
+            }
+            Err(e) => {
+                self.tx_error = Some(format!("mode send: {e}"));
+                self.mode_phase = ModePhase::Result {
+                    mode,
+                    result: ModeResult::Failed,
+                    at: Instant::now(),
+                };
+            }
+        }
+    }
+
+    fn check_mode_timeout(&mut self) {
+        if let ModePhase::Waiting { mode, sent_at } = self.mode_phase
+            && ack_timed_out(sent_at, Instant::now())
+        {
+            self.mode_phase = ModePhase::Result {
+                mode,
+                result: ModeResult::TimedOut,
+                at: Instant::now(),
+            };
+        }
+    }
+
+    // HOLD / RTL safety buttons — only when Connected and armed.
+    fn show_safety_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
+        self.check_mode_timeout();
+        let armed =
+            link == LinkState::Connected && self.last_base_mode.is_some_and(armed_from_base_mode);
+        let can_command = armed && !self.replay;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(can_command, |ui| {
+                if ui
+                    .button("Hold")
+                    .on_hover_text("MAV_CMD_DO_SET_MODE → AUTO LOITER (hold position)")
+                    .clicked()
+                {
+                    self.send_mode_command(SafetyMode::Hold);
+                }
+                if ui
+                    .button("RTL")
+                    .on_hover_text("MAV_CMD_DO_SET_MODE → AUTO RTL (return to launch)")
+                    .clicked()
+                {
+                    self.send_mode_command(SafetyMode::Rtl);
+                }
+            });
+        });
+        match self.mode_phase {
+            ModePhase::Waiting { mode, .. } => {
+                let what = match mode {
+                    SafetyMode::Hold => "HOLD",
+                    SafetyMode::Rtl => "RTL",
+                };
+                ui.colored_label(egui::Color32::YELLOW, format!("Waiting for {what} ACK…"));
+            }
+            ModePhase::Result { mode, result, at } => {
+                let what = match mode {
+                    SafetyMode::Hold => "Hold",
+                    SafetyMode::Rtl => "RTL",
+                };
+                let (color, text) = match result {
+                    ModeResult::Accepted => (egui::Color32::GREEN, format!("{what}: accepted")),
+                    ModeResult::Denied => (egui::Color32::RED, format!("{what}: denied")),
+                    ModeResult::Failed => (egui::Color32::RED, format!("{what}: failed")),
+                    ModeResult::TimedOut => (egui::Color32::YELLOW, format!("{what}: timeout")),
+                };
+                show_fading_result(ui, color, &text, at, Instant::now());
+            }
+            ModePhase::Idle => {}
         }
     }
 
@@ -1313,6 +1431,8 @@ impl eframe::App for GcsApp {
 
                 ui.separator();
                 self.show_arm_ui(ui, link);
+                ui.separator();
+                self.show_safety_ui(ui, link);
 
                 ui.separator();
                 self.show_mission_ui(ui, link);

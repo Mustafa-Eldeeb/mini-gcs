@@ -15,6 +15,24 @@ pub enum ArmResult {
     TimedOut,
 }
 
+// Safety mode change (HOLD / RTL) requested by the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyMode {
+    // AUTO LOITER — hold position (PX4 main=4, sub=3)
+    Hold,
+    // AUTO RTL — return to launch (PX4 main=4, sub=5)
+    Rtl,
+}
+
+// Outcome of a DO_SET_MODE attempt (same ACK vocabulary as arm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeResult {
+    Accepted,
+    Denied,
+    Failed,
+    TimedOut,
+}
+
 // Builds MAV_CMD_COMPONENT_ARM_DISARM as COMMAND_LONG.
 // param1: 1 = arm, 0 = disarm. Pure — no connection involved.
 pub fn arm_disarm_message(arm: bool, target_system: u8) -> MavMessage {
@@ -33,6 +51,32 @@ pub fn arm_disarm_message(arm: bool, target_system: u8) -> MavMessage {
     })
 }
 
+// MAV_CMD_DO_SET_MODE as COMMAND_LONG for a safety mode change.
+// Observed on PX4 SITL (STUDY Q17): AUTO LOITER custom_mode=50593792
+// (main=4, sub=3), AUTO RTL custom_mode=84148224 (main=4, sub=5).
+// param1 = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED (1)
+// param2 = PX4 main mode (4 = AUTO)
+// param3 = AUTO sub-mode (3 = LOITER / 5 = RTL)
+pub fn set_mode_message(mode: SafetyMode, target_system: u8) -> MavMessage {
+    let (main, sub) = match mode {
+        SafetyMode::Hold => (4.0, 3.0),
+        SafetyMode::Rtl => (4.0, 5.0),
+    };
+    MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+        param1: 1.0, // MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+        param2: main,
+        param3: sub,
+        param4: 0.0,
+        param5: 0.0,
+        param6: 0.0,
+        param7: 0.0,
+        command: MavCmd::MAV_CMD_DO_SET_MODE,
+        target_system,
+        target_component: 0,
+        confirmation: 0,
+    })
+}
+
 // Interprets a COMMAND_ACK for the arm/disarm command.
 // Returns None when the ACK is for a different command (not ours to report).
 pub fn arm_result_from_ack(command: u16, result: u8) -> Option<ArmResult> {
@@ -44,6 +88,19 @@ pub fn arm_result_from_ack(command: u16, result: u8) -> Option<ArmResult> {
         r if r == MavResult::MAV_RESULT_DENIED as u8 => ArmResult::Denied,
         r if r == MavResult::MAV_RESULT_TEMPORARILY_REJECTED as u8 => ArmResult::Denied,
         _ => ArmResult::Failed,
+    })
+}
+
+// Interprets a COMMAND_ACK for MAV_CMD_DO_SET_MODE (HOLD / RTL).
+pub fn mode_result_from_ack(command: u16, result: u8) -> Option<ModeResult> {
+    if command != MavCmd::MAV_CMD_DO_SET_MODE as u16 {
+        return None;
+    }
+    Some(match result {
+        r if r == MavResult::MAV_RESULT_ACCEPTED as u8 => ModeResult::Accepted,
+        r if r == MavResult::MAV_RESULT_DENIED as u8 => ModeResult::Denied,
+        r if r == MavResult::MAV_RESULT_TEMPORARILY_REJECTED as u8 => ModeResult::Denied,
+        _ => ModeResult::Failed,
     })
 }
 
@@ -72,6 +129,53 @@ mod tests {
         };
         assert_eq!(msg.param1, 0.0);
         assert_eq!(msg.target_system, 42);
+    }
+
+    #[test]
+    fn set_mode_hold_and_rtl_use_observed_px4_layout() {
+        let MavMessage::COMMAND_LONG(msg) = set_mode_message(SafetyMode::Hold, 1) else {
+            panic!("expected COMMAND_LONG");
+        };
+        assert_eq!(msg.command, MavCmd::MAV_CMD_DO_SET_MODE);
+        assert_eq!(msg.param1, 1.0); // CUSTOM_MODE_ENABLED
+        assert_eq!(msg.param2, 4.0); // AUTO main
+        assert_eq!(msg.param3, 3.0); // LOITER sub
+        assert_eq!(msg.target_system, 1);
+
+        let MavMessage::COMMAND_LONG(msg) = set_mode_message(SafetyMode::Rtl, 7) else {
+            panic!("expected COMMAND_LONG");
+        };
+        assert_eq!(msg.command, MavCmd::MAV_CMD_DO_SET_MODE);
+        assert_eq!(msg.param1, 1.0);
+        assert_eq!(msg.param2, 4.0);
+        assert_eq!(msg.param3, 5.0); // RTL sub
+        assert_eq!(msg.target_system, 7);
+    }
+
+    #[test]
+    fn mode_ack_interpretation_maps_results_only_for_do_set_mode() {
+        let mode_cmd = MavCmd::MAV_CMD_DO_SET_MODE as u16;
+        assert_eq!(
+            mode_result_from_ack(mode_cmd, MavResult::MAV_RESULT_ACCEPTED as u8),
+            Some(ModeResult::Accepted)
+        );
+        assert_eq!(
+            mode_result_from_ack(mode_cmd, MavResult::MAV_RESULT_DENIED as u8),
+            Some(ModeResult::Denied)
+        );
+        assert_eq!(
+            mode_result_from_ack(mode_cmd, MavResult::MAV_RESULT_TEMPORARILY_REJECTED as u8),
+            Some(ModeResult::Denied)
+        );
+        assert_eq!(
+            mode_result_from_ack(mode_cmd, MavResult::MAV_RESULT_FAILED as u8),
+            Some(ModeResult::Failed)
+        );
+        // ACK for arm is not a mode result
+        assert_eq!(
+            mode_result_from_ack(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u16, 0),
+            None
+        );
     }
 
     #[test]
