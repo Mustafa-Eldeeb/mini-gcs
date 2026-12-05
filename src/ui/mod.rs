@@ -483,6 +483,47 @@ fn battery_color(pct: Option<i8>) -> egui::Color32 {
     }
 }
 
+// Ground speed (m/s) above which the vehicle counts as flying for the
+// stronger arm/disarm confirmation dialog.
+pub const FLYING_SPEED_MPS: f32 = 1.0;
+// Relative altitude (m AGL) above which the vehicle counts as flying.
+pub const FLYING_REL_ALT_M: f32 = 2.0;
+
+// True when the vehicle is airborne: ground speed or relative altitude
+// above the thresholds. Missing fields do not count as flying.
+fn is_flying(ground_speed_mps: Option<f32>, relative_alt_m: Option<f64>) -> bool {
+    let fast = ground_speed_mps.is_some_and(|s| s.is_finite() && s > FLYING_SPEED_MPS);
+    let high = relative_alt_m.is_some_and(|a| a.is_finite() && a > FLYING_REL_ALT_M as f64);
+    fast || high
+}
+
+// Enable rules for the Arm / Disarm buttons.
+// Both require a live non-replay link with a known vehicle sysid.
+// Arm is additionally disabled when already armed; Disarm when not armed.
+// `waiting` (ACK in flight) disables both so a double-click cannot stack.
+fn arm_buttons_enabled(
+    link_connected: bool,
+    replay: bool,
+    has_vehicle: bool,
+    armed: bool,
+    waiting: bool,
+) -> (bool, bool) {
+    let base = link_connected && !replay && has_vehicle && !waiting;
+    (base && !armed, base && armed)
+}
+
+// Upload is enabled only with a non-empty plan (0 WP would send a
+// dangerous MISSION_COUNT 0 / clear the vehicle mission) and no transfer
+// already in flight.
+fn upload_enabled(
+    link_connected: bool,
+    replay: bool,
+    uploading: bool,
+    wire_item_count: usize,
+) -> bool {
+    link_connected && !replay && !uploading && wire_item_count > 0
+}
+
 // Draws the planned mission path and numbered waypoint markers.
 fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
     if waypoints.is_empty() {
@@ -664,6 +705,7 @@ impl GcsApp {
                 lat,
                 lon,
                 alt_m,
+                relative_alt_m,
                 vx_mps,
                 vy_mps,
                 vz_mps,
@@ -672,6 +714,7 @@ impl GcsApp {
                     self.telemetry.lat = lat;
                     self.telemetry.lon = lon;
                     self.telemetry.alt_m = alt_m;
+                    self.telemetry.relative_alt_m = relative_alt_m;
                     self.telemetry.vx_mps = vx_mps;
                     self.telemetry.vy_mps = vy_mps;
                     self.telemetry.vz_mps = vz_mps;
@@ -1122,19 +1165,38 @@ impl GcsApp {
     fn show_arm_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
         self.check_arm_timeout();
 
-        let can_command = link == LinkState::Connected && !self.replay;
+        let link_connected = link == LinkState::Connected;
+        let armed = link_connected && self.last_base_mode.is_some_and(armed_from_base_mode);
+        let waiting = matches!(self.arm_phase, ArmPhase::Waiting { .. });
+        let (can_arm, can_disarm) = arm_buttons_enabled(
+            link_connected,
+            self.replay,
+            self.vehicle.load().is_some(),
+            armed,
+            waiting,
+        );
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_command, |ui| {
-                if ui.button("Arm").clicked() {
+            ui.add_enabled_ui(can_arm, |ui| {
+                if ui
+                    .button("Arm")
+                    .on_hover_text("Send MAV_CMD_COMPONENT_ARM_DISARM (arm)")
+                    .clicked()
+                {
                     self.arm_phase = ArmPhase::Confirm(true);
                 }
-                if ui.button("Disarm").clicked() {
+            });
+            ui.add_enabled_ui(can_disarm, |ui| {
+                if ui
+                    .button("Disarm")
+                    .on_hover_text("Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)")
+                    .clicked()
+                {
                     self.arm_phase = ArmPhase::Confirm(false);
                 }
             });
         });
-        if !can_command && self.replay {
-            ui.label("Commands disabled in replay");
+        if self.replay {
+            ui.colored_label(egui::Color32::GRAY, "Commands disabled in replay");
         }
 
         // Result / progress line
@@ -1162,27 +1224,50 @@ impl GcsApp {
         if let ArmPhase::Confirm(arm) = self.arm_phase {
             let mut open = true;
             let mut confirmed = false;
-            let title = if arm {
-                "Arm vehicle?"
-            } else {
-                "Disarm vehicle?"
+            let flying = is_flying(
+                self.direction_readout().ground_speed,
+                self.telemetry.relative_alt_m,
+            );
+            // Stronger wording when the vehicle is airborne (esp. disarm).
+            let title = match (arm, flying) {
+                (true, true) => "Arm while flying?",
+                (true, false) => "Arm vehicle?",
+                (false, true) => "Disarm while flying?",
+                (false, false) => "Disarm vehicle?",
+            };
+            let body = match (arm, flying) {
+                (true, true) => {
+                    "Vehicle reports airborne (speed/altitude). Arm MAV_CMD_COMPONENT_ARM_DISARM anyway?"
+                }
+                (true, false) => "Send MAV_CMD_COMPONENT_ARM_DISARM (arm)?",
+                (false, true) => {
+                    "VEHICLE IS AIRBORNE — disarm will cut motors in flight. Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?"
+                }
+                (false, false) => "Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?",
             };
             let response = egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ui.ctx(), |ui| {
-                    ui.label(if arm {
-                        "Send MAV_CMD_COMPONENT_ARM_DISARM (arm)?"
+                    if flying {
+                        ui.colored_label(egui::Color32::from_rgb(255, 140, 0), body);
                     } else {
-                        "Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?"
-                    });
+                        ui.label(body);
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             confirmed = false;
                             open = false;
                         }
-                        if ui.button("Confirm").clicked() {
+                        let confirm_label = if arm {
+                            "Confirm"
+                        } else if flying {
+                            "Disarm anyway"
+                        } else {
+                            "Confirm"
+                        };
+                        if ui.button(confirm_label).clicked() {
                             confirmed = true;
                             open = false;
                         }
@@ -1210,6 +1295,8 @@ impl GcsApp {
             self.mission_phase,
             MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
         );
+        let wire_count = self.mission_item_count();
+        let can_upload = upload_enabled(can_command, false, uploading, wire_count);
 
         ui.horizontal(|ui| {
             if ui
@@ -1222,7 +1309,7 @@ impl GcsApp {
             ui.label(format!(
                 "{} WP / {} items",
                 self.waypoints.len(),
-                self.mission_item_count()
+                wire_count
             ));
         });
         if self.plan_mode {
@@ -1248,10 +1335,14 @@ impl GcsApp {
         }
 
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_command && !uploading, |ui| {
+            ui.add_enabled_ui(can_upload, |ui| {
                 if ui
                     .button("Upload")
-                    .on_hover_text("Send MISSION_COUNT + items to the vehicle")
+                    .on_hover_text(if wire_count == 0 {
+                        "Add at least one waypoint before uploading"
+                    } else {
+                        "Send MISSION_COUNT + items to the vehicle"
+                    })
                     .clicked()
                 {
                     self.start_mission_upload();
@@ -1710,6 +1801,71 @@ mod tests {
         assert_eq!(battery_color(Some(19)), egui::Color32::RED);
         assert_eq!(battery_color(Some(0)), egui::Color32::RED);
         assert_eq!(battery_color(None), egui::Color32::GRAY);
+    }
+
+    #[test]
+    fn arm_buttons_enable_rules() {
+        // Disarmed on a live link: Arm on, Disarm off
+        assert_eq!(
+            arm_buttons_enabled(true, false, true, false, false),
+            (true, false)
+        );
+        // Armed: Disarm on, Arm off
+        assert_eq!(
+            arm_buttons_enabled(true, false, true, true, false),
+            (false, true)
+        );
+        // Replay blocks both
+        assert_eq!(
+            arm_buttons_enabled(true, true, true, false, false),
+            (false, false)
+        );
+        // Not connected / no vehicle sysid: both off
+        assert_eq!(
+            arm_buttons_enabled(false, false, true, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            arm_buttons_enabled(true, false, false, false, false),
+            (false, false)
+        );
+        // ACK in flight: both off (no stacked commands)
+        assert_eq!(
+            arm_buttons_enabled(true, false, true, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            arm_buttons_enabled(true, false, true, true, true),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn upload_requires_nonempty_plan_and_idle_transfer() {
+        // Empty plan never enables Upload (would clear the vehicle mission)
+        assert!(!upload_enabled(true, false, false, 0));
+        assert!(upload_enabled(true, false, false, 1));
+        assert!(upload_enabled(true, false, false, 5));
+        // Uploading / replay / disconnected block
+        assert!(!upload_enabled(true, false, true, 3));
+        assert!(!upload_enabled(true, true, false, 3));
+        assert!(!upload_enabled(false, false, false, 3));
+    }
+
+    #[test]
+    fn is_flying_thresholds() {
+        assert!(!is_flying(None, None));
+        assert!(!is_flying(Some(0.0), Some(0.0)));
+        // Exactly at threshold is not "flying" (strict >)
+        assert!(!is_flying(
+            Some(FLYING_SPEED_MPS),
+            Some(FLYING_REL_ALT_M as f64)
+        ));
+        assert!(is_flying(Some(FLYING_SPEED_MPS + 0.1), None));
+        assert!(is_flying(None, Some(FLYING_REL_ALT_M as f64 + 0.1)));
+        assert!(is_flying(Some(2.0), None));
+        assert!(!is_flying(Some(f32::NAN), Some(f64::NAN)));
+        assert!(!is_flying(Some(-1.0), Some(-0.5)));
     }
 
     #[test]

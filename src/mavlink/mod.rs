@@ -382,6 +382,7 @@ mod tests {
                 lat: 1.0,
                 lon: 2.0,
                 alt_m: 3.0,
+                relative_alt_m: None,
                 vx_mps: None,
                 vy_mps: None,
                 vz_mps: None,

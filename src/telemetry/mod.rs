@@ -149,6 +149,10 @@ pub enum TelemetryEvent {
         lat: f64,
         lon: f64,
         alt_m: f64,
+        // Height above home (GLOBAL_POSITION_INT.relative_alt), metres.
+        // None = not in this log / not sent.
+        #[serde(default)]
+        relative_alt_m: Option<f64>,
         // Ground speeds from GLOBAL_POSITION_INT, m/s (N/E/D). None = not in this log.
         #[serde(default)]
         vx_mps: Option<f32>,
@@ -220,6 +224,8 @@ enum FullEvent {
         lon: f64,
         alt_m: f64,
         #[serde(default)]
+        relative_alt_m: Option<f64>,
+        #[serde(default)]
         vx_mps: Option<f32>,
         #[serde(default)]
         vy_mps: Option<f32>,
@@ -271,6 +277,7 @@ impl From<FullEvent> for TelemetryEvent {
                 lat,
                 lon,
                 alt_m,
+                relative_alt_m,
                 vx_mps,
                 vy_mps,
                 vz_mps,
@@ -278,6 +285,7 @@ impl From<FullEvent> for TelemetryEvent {
                 lat,
                 lon,
                 alt_m,
+                relative_alt_m,
                 vx_mps,
                 vy_mps,
                 vz_mps,
@@ -488,6 +496,8 @@ pub fn parse(sysid: u32, msg: MavMessage) -> Option<TelemetryEvent> {
             lat: p.lat as f64 / 1e7,
             lon: p.lon as f64 / 1e7,
             alt_m: p.alt as f64 / 1000.0,
+            // MAVLink: mm → m (relative_alt is height above home)
+            relative_alt_m: Some(p.relative_alt as f64 / 1000.0),
             // MAVLink: cm/s → m/s (observed idle: vx=-4 → -0.04 m/s)
             vx_mps: Some(p.vx as f32 / 100.0),
             vy_mps: Some(p.vy as f32 / 100.0),
@@ -574,6 +584,8 @@ pub struct Telemetry {
     pub lat: f64,
     pub lon: f64,
     pub alt_m: f64,
+    // Height above home (AGL), metres — GLOBAL_POSITION_INT.relative_alt
+    pub relative_alt_m: Option<f64>,
     // Ground speeds m/s (N/E/D) from GLOBAL_POSITION_INT
     pub vx_mps: Option<f32>,
     pub vy_mps: Option<f32>,
@@ -772,6 +784,7 @@ mod tests {
             lat,
             lon,
             alt_m,
+            relative_alt_m,
             vx_mps,
             ..
         }) = parse(1, msg)
@@ -781,6 +794,8 @@ mod tests {
         assert!((lat - 47.397742).abs() < 1e-6);
         assert!((lon - 8.545594).abs() < 1e-6);
         assert!((alt_m - 488.0).abs() < 1e-6);
+        // Default relative_alt=0 → 0.0 m (Some, not None)
+        assert_eq!(relative_alt_m, Some(0.0));
         // Default GLOBAL_POSITION_INT has vx=0 → 0.0 m/s (Some, not None)
         assert_eq!(vx_mps, Some(0.0));
     }
@@ -793,12 +808,14 @@ mod tests {
                 lat: 473_977_427,
                 lon: 85_455_938,
                 alt: 489_422,
+                relative_alt: 12_345, // 12.345 m above home
                 vx: -4,
                 vy: 0,
                 vz: 0,
                 ..Default::default()
             });
         let Some(TelemetryEvent::Position {
+            relative_alt_m,
             vx_mps,
             vy_mps,
             vz_mps,
@@ -807,6 +824,7 @@ mod tests {
         else {
             panic!("expected position");
         };
+        assert_eq!(relative_alt_m, Some(12.345));
         assert!((vx_mps.unwrap() - (-0.04)).abs() < 1e-6);
         assert!((vy_mps.unwrap() - 0.0).abs() < 1e-6);
         assert!((vz_mps.unwrap() - 0.0).abs() < 1e-6);
@@ -842,6 +860,7 @@ mod tests {
         let record: crate::logging::LogRecord = serde_json::from_str(old).expect("old position");
         let TelemetryEvent::Position {
             lat,
+            relative_alt_m,
             vx_mps,
             vy_mps,
             vz_mps,
@@ -851,6 +870,7 @@ mod tests {
             panic!("expected position");
         };
         assert!((lat - 47.3).abs() < 1e-9);
+        assert_eq!(relative_alt_m, None);
         assert_eq!(vx_mps, None);
         assert_eq!(vy_mps, None);
         assert_eq!(vz_mps, None);
