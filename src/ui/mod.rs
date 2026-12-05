@@ -596,6 +596,25 @@ fn seconds_ago_points(history: &VecDeque<[f64; 2]>, now: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
+// Operator-facing armed line: friendly text, raw base_mode only in the tooltip.
+// Returns (label, Some(raw)) when a heartbeat supplied base_mode.
+fn armed_status(connected: bool, base_mode: Option<u8>) -> (&'static str, Option<u8>) {
+    match (connected, base_mode) {
+        (true, Some(bm)) if armed_from_base_mode(bm) => ("ARMED", Some(bm)),
+        (true, Some(bm)) => ("DISARMED", Some(bm)),
+        _ => ("UNKNOWN", None),
+    }
+}
+
+// Hover text for the flight-mode line: raw HEARTBEAT.custom_mode (hex + dec).
+fn mode_tooltip(custom_mode: Option<u32>) -> Option<String> {
+    custom_mode.map(|cm| format!("HEARTBEAT.custom_mode = {cm} (0x{cm:08X})"))
+}
+
+// Side-panel width bounds: default 260, never wider than 320.
+const SIDEBAR_DEFAULT_W: f32 = 260.0;
+const SIDEBAR_MAX_W: f32 = 320.0;
+
 // Draws the planned mission path and numbered waypoint markers.
 fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
     if waypoints.is_empty() {
@@ -1541,7 +1560,8 @@ impl eframe::App for GcsApp {
         self.update_rate();
 
         egui::Panel::left("telemetry")
-            .default_size(260.0)
+            .default_size(SIDEBAR_DEFAULT_W)
+            .max_size(SIDEBAR_MAX_W)
             .show(ui, |ui| {
                 ui.heading("Mini GCS");
                 if self.replay {
@@ -1567,7 +1587,8 @@ impl eframe::App for GcsApp {
                     ui.colored_label(color, text);
                 }
 
-                match link_state(self.last_heartbeat, &self.transport, Instant::now()) {
+                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
+                match link {
                     LinkState::Waiting => {
                         ui.colored_label(egui::Color32::GRAY, "Waiting for vehicle...")
                     }
@@ -1580,152 +1601,179 @@ impl eframe::App for GcsApp {
                         ui.colored_label(egui::Color32::RED, "CONNECTION ERROR")
                     }
                 };
-                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
-                // Armed state at the top of the panel: UNKNOWN unless the link is
-                // Connected and a heartbeat carried base_mode (PX4: 29 / 157).
-                match (link, self.last_base_mode) {
-                    (LinkState::Connected, Some(bm)) if armed_from_base_mode(bm) => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 140, 0),
-                            format!("ARMED (base_mode={bm})"),
-                        );
-                    }
-                    (LinkState::Connected, Some(bm)) => {
-                        ui.colored_label(egui::Color32::GRAY, format!("DISARMED (base_mode={bm})"));
-                    }
-                    (LinkState::Connected, None) => {
-                        ui.colored_label(egui::Color32::GRAY, "UNKNOWN");
-                    }
-                    _ => {
-                        ui.colored_label(egui::Color32::GRAY, "UNKNOWN");
-                    }
-                }
-                // Flight mode from HEARTBEAT.custom_mode (PX4 main/sub bits)
-                match (link, self.last_custom_mode) {
-                    (LinkState::Connected, Some(cm)) => {
-                        let mode = flight_mode_from_custom_mode(cm);
-                        ui.label(format!("Mode: {}", flight_mode_label(&mode)));
-                    }
-                    (LinkState::Connected, None) => {
-                        ui.label("Mode: UNKNOWN");
-                    }
-                    _ => {
-                        ui.label("Mode: UNKNOWN");
-                    }
-                }
-                if let Some(err) = &self.transport_error {
-                    ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
-                }
-                if let Some(err) = &self.tx_error {
-                    ui.colored_label(egui::Color32::RED, format!("TX error: {err}"));
-                }
-                ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
-                // Drops are discrete (critical) queue overflows only. Attitude/
-                // Position are latest-value coalesced and never counted here.
-                ui.label(format!(
-                    "Queue drops: {} (hb {} / other {})",
-                    self.stats.dropped.load(Ordering::Relaxed),
-                    self.stats.dropped_heartbeat.load(Ordering::Relaxed),
-                    self.stats.dropped_other.load(Ordering::Relaxed),
-                ));
 
-                ui.separator();
-                self.show_arm_ui(ui, link);
-                ui.separator();
-                self.show_safety_ui(ui, link);
+                // --- Status: armed + mode + command buttons ---
+                egui::CollapsingHeader::new("Status")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let connected = link == LinkState::Connected;
+                        let (armed_text, raw_bm) = armed_status(connected, self.last_base_mode);
+                        let armed_color = match armed_text {
+                            "ARMED" => egui::Color32::from_rgb(255, 140, 0),
+                            _ => egui::Color32::GRAY,
+                        };
+                        let armed_label = ui.colored_label(armed_color, armed_text);
+                        if let Some(bm) = raw_bm {
+                            armed_label
+                                .on_hover_text(format!("HEARTBEAT.base_mode = {bm} (0x{bm:02X})"));
+                        }
 
-                ui.separator();
-                self.show_mission_ui(ui, link);
+                        // Friendly mode name; raw custom_mode only in the tooltip.
+                        // Unknown already embeds the raw value in the label.
+                        let mode_text = match (link, self.last_custom_mode) {
+                            (LinkState::Connected, Some(cm)) => {
+                                format!(
+                                    "Mode: {}",
+                                    flight_mode_label(&flight_mode_from_custom_mode(cm))
+                                )
+                            }
+                            _ => "Mode: UNKNOWN".to_string(),
+                        };
+                        let mode_label = ui.label(mode_text);
+                        if let Some(tip) = mode_tooltip(
+                            (link == LinkState::Connected)
+                                .then_some(self.last_custom_mode)
+                                .flatten(),
+                        ) {
+                            mode_label.on_hover_text(tip);
+                        } else if link != LinkState::Connected {
+                            mode_label.on_hover_text("No heartbeat received yet");
+                        }
 
-                ui.separator();
-                // Three independent directions + mission progress (Task 5)
-                let dirs = self.direction_readout();
-                let (pos_mark, att_mark) = (
-                    stale_marker(self.telemetry.last_position, Instant::now()),
-                    stale_marker(self.telemetry.last_attitude, Instant::now()),
-                );
-                ui.horizontal(|ui| {
-                    ui.colored_label(COLOR_HEADING, "HEADING");
-                    ui.label(fmt_angle(dirs.heading, att_mark));
-                });
-                ui.horizontal(|ui| {
-                    ui.colored_label(COLOR_TRACK, "GROUND TRACK");
-                    ui.label(fmt_angle(dirs.track, pos_mark));
-                });
-                // Mission-specific readouts only while AUTO MISSION is active
-                if in_auto_mission(self.last_custom_mode) {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(COLOR_BEARING, "MISSION BEARING");
-                        ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
+                        ui.separator();
+                        self.show_arm_ui(ui, link);
+                        ui.separator();
+                        self.show_safety_ui(ui, link);
                     });
-                    match (dirs.distance_m, dirs.wp_seq) {
-                        (Some(d), Some(seq)) => {
-                            ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
-                        }
-                        (Some(d), None) => {
-                            ui.label(format!("Dist: {d:.0} m{pos_mark}"));
-                        }
-                        (None, Some(seq)) => {
-                            ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
-                        }
-                        (None, None) => {
-                            ui.colored_label(
-                                egui::Color32::GRAY,
-                                "Mission bearing: — (no active WP)",
-                            );
-                        }
-                    }
-                    if let Some((cur, total)) = dirs.progress {
-                        ui.label(format!("Mission progress: {cur}/{total}"));
-                    }
-                } else {
-                    ui.colored_label(egui::Color32::GRAY, "No active mission");
-                }
-                match (dirs.ground_speed, dirs.vert_speed) {
-                    (Some(h), Some(v)) => {
-                        ui.label(format!("Horiz: {h:.2} m/s  Vert: {v:+.2}{pos_mark}"));
-                    }
-                    _ => {
-                        ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
-                    }
-                }
 
-                let t = &self.telemetry;
-                // Artificial horizon: only "fresh" once attitude has actually arrived
-                let att_fresh = t.last_attitude.is_some() && att_mark.is_empty();
-                let (roll, pitch) = (t.roll_deg, t.pitch_deg);
-                let horizon_rect = {
-                    let side = 120.0f32;
-                    let size = egui::vec2(side, side);
-                    let pos = ui.available_rect_before_wrap().left_top()
-                        + egui::vec2(((ui.available_width() - side) * 0.5).max(0.0), 4.0);
-                    egui::Rect::from_min_size(pos, size)
-                };
-                ui.allocate_space(egui::vec2(0.0, 128.0));
-                draw_artificial_horizon(ui.painter(), horizon_rect, roll, pitch, att_fresh);
-                ui.label(format!("Roll:  {roll:.1}°{att_mark}"));
-                ui.label(format!("Pitch: {pitch:.1}°{att_mark}"));
-                ui.label(format!("Yaw:   {:.1}°{att_mark}", t.yaw_deg));
-                ui.separator();
-                ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
-                ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
-                ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
-                // Battery moved to the top of the panel (item 3)
+                // --- Mission: plan / upload / start + live mission readouts ---
+                egui::CollapsingHeader::new("Mission")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        self.show_mission_ui(ui, link);
+                        ui.separator();
+                        let dirs = self.direction_readout();
+                        let pos_mark = stale_marker(self.telemetry.last_position, Instant::now());
+                        if in_auto_mission(self.last_custom_mode) {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(COLOR_BEARING, "MISSION BEARING");
+                                ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
+                            });
+                            match (dirs.distance_m, dirs.wp_seq) {
+                                (Some(d), Some(seq)) => {
+                                    ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
+                                }
+                                (Some(d), None) => {
+                                    ui.label(format!("Dist: {d:.0} m{pos_mark}"));
+                                }
+                                (None, Some(seq)) => {
+                                    ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
+                                }
+                                (None, None) => {
+                                    ui.colored_label(
+                                        egui::Color32::GRAY,
+                                        "Mission bearing: — (no active WP)",
+                                    );
+                                }
+                            }
+                            if let Some((cur, total)) = dirs.progress {
+                                ui.label(format!("Mission progress: {cur}/{total}"));
+                            }
+                        } else {
+                            ui.colored_label(egui::Color32::GRAY, "No active mission");
+                        }
+                    });
 
-                ui.separator();
-                ui.label("Relative altitude (m AGL), last 60 s");
-                let now = self.started.elapsed().as_secs_f64();
-                let points = seconds_ago_points(&self.altitude, now);
-                let y_values: Vec<f64> = points.iter().map(|p| p[1]).collect();
-                let (y_lo, y_hi) = altitude_y_bounds(&y_values);
-                Plot::new("altitude")
-                    .height(180.0)
-                    .x_axis_label("t (s ago)")
-                    .y_axis_label("rel alt (m)")
-                    .default_x_bounds(-ALT_PLOT_WINDOW_SECS, 0.0)
-                    .default_y_bounds(y_lo, y_hi)
-                    .show(ui, |plot| {
-                        plot.line(Line::new("relative altitude", PlotPoints::from(points)));
+                // --- Attitude: horizon + roll/pitch/yaw + heading ---
+                egui::CollapsingHeader::new("Attitude")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let t = &self.telemetry;
+                        let att_mark = stale_marker(t.last_attitude, Instant::now());
+                        let att_fresh = t.last_attitude.is_some() && att_mark.is_empty();
+                        let (roll, pitch) = (t.roll_deg, t.pitch_deg);
+                        let horizon_rect = {
+                            let side = 120.0f32;
+                            let size = egui::vec2(side, side);
+                            let pos = ui.available_rect_before_wrap().left_top()
+                                + egui::vec2(((ui.available_width() - side) * 0.5).max(0.0), 4.0);
+                            egui::Rect::from_min_size(pos, size)
+                        };
+                        ui.allocate_space(egui::vec2(0.0, 128.0));
+                        draw_artificial_horizon(ui.painter(), horizon_rect, roll, pitch, att_fresh);
+                        ui.label(format!("Roll:  {roll:.1}°{att_mark}"));
+                        ui.label(format!("Pitch: {pitch:.1}°{att_mark}"));
+                        ui.label(format!("Yaw:   {:.1}°{att_mark}", t.yaw_deg));
+                        let dirs = self.direction_readout();
+                        ui.horizontal(|ui| {
+                            ui.colored_label(COLOR_HEADING, "HEADING");
+                            ui.label(fmt_angle(dirs.heading, att_mark));
+                        });
+                    });
+
+                // --- Position: lat/lon/alt, track, speeds, altitude plot ---
+                egui::CollapsingHeader::new("Position")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let t = &self.telemetry;
+                        let pos_mark = stale_marker(t.last_position, Instant::now());
+                        ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
+                        ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
+                        ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
+                        let dirs = self.direction_readout();
+                        ui.horizontal(|ui| {
+                            ui.colored_label(COLOR_TRACK, "GROUND TRACK");
+                            ui.label(fmt_angle(dirs.track, pos_mark));
+                        });
+                        match (dirs.ground_speed, dirs.vert_speed) {
+                            (Some(h), Some(v)) => {
+                                ui.label(format!("Horiz: {h:.2} m/s  Vert: {v:+.2}{pos_mark}"));
+                            }
+                            _ => {
+                                ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
+                            }
+                        }
+
+                        ui.separator();
+                        ui.label("Relative altitude (m AGL), last 60 s");
+                        let now = self.started.elapsed().as_secs_f64();
+                        let points = seconds_ago_points(&self.altitude, now);
+                        let y_values: Vec<f64> = points.iter().map(|p| p[1]).collect();
+                        let (y_lo, y_hi) = altitude_y_bounds(&y_values);
+                        Plot::new("altitude")
+                            .height(180.0)
+                            .x_axis_label("t (s ago)")
+                            .y_axis_label("rel alt (m)")
+                            .default_x_bounds(-ALT_PLOT_WINDOW_SECS, 0.0)
+                            .default_y_bounds(y_lo, y_hi)
+                            .show(ui, |plot| {
+                                plot.line(Line::new("relative altitude", PlotPoints::from(points)));
+                            });
+                    });
+
+                // --- Diagnostics: errors, throughput, queue drops ---
+                egui::CollapsingHeader::new("Diagnostics")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some(err) = &self.transport_error {
+                            ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
+                        }
+                        if let Some(err) = &self.tx_error {
+                            ui.colored_label(egui::Color32::RED, format!("TX error: {err}"));
+                        }
+                        ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
+                        // Drops are discrete (critical) queue overflows only. Attitude/
+                        // Position are latest-value coalesced and never counted here.
+                        ui.label(format!(
+                            "Queue drops: {} (hb {} / other {})",
+                            self.stats.dropped.load(Ordering::Relaxed),
+                            self.stats.dropped_heartbeat.load(Ordering::Relaxed),
+                            self.stats.dropped_other.load(Ordering::Relaxed),
+                        ));
+                        ui.colored_label(
+                            egui::Color32::GRAY,
+                            "Hint: expand Status / Mission for command controls",
+                        );
                     });
             });
 
@@ -2065,6 +2113,32 @@ mod tests {
                 .any(|r| r.0 == COLOR_PATH && r.1 == "Planned path")
         );
         assert!(rows.iter().any(|r| r.0 == COLOR_HOME && r.1 == "Home"));
+    }
+
+    #[test]
+    fn armed_status_is_friendly_and_keeps_raw_for_tooltip() {
+        // Connected + observed PX4 base_mode 157 (armed) / 29 (disarmed)
+        assert_eq!(armed_status(true, Some(157)), ("ARMED", Some(157)));
+        assert_eq!(armed_status(true, Some(29)), ("DISARMED", Some(29)));
+        // Connected but no heartbeat base_mode yet → UNKNOWN, no raw
+        assert_eq!(armed_status(true, None), ("UNKNOWN", None));
+        // Not connected never claims ARMED even if a stale base_mode is remembered
+        assert_eq!(armed_status(false, Some(157)), ("UNKNOWN", None));
+        assert_eq!(armed_status(false, None), ("UNKNOWN", None));
+    }
+
+    #[test]
+    fn mode_tooltip_carries_raw_custom_mode() {
+        assert_eq!(
+            mode_tooltip(Some(50_593_792)),
+            Some("HEARTBEAT.custom_mode = 50593792 (0x03040000)".to_string())
+        );
+        assert_eq!(mode_tooltip(None), None);
+        // Unknown label still embeds the raw value (telemetry::flight_mode_label)
+        assert_eq!(
+            flight_mode_label(&crate::telemetry::FlightMode::Unknown(42)),
+            "Unknown (raw: 42)"
+        );
     }
 
     #[test]
