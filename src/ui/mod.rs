@@ -34,6 +34,10 @@ fn heading_offset(heading_deg: f32, length: f32) -> egui::Vec2 {
 const COLOR_HEADING: egui::Color32 = egui::Color32::RED;
 const COLOR_TRACK: egui::Color32 = egui::Color32::from_rgb(0, 230, 118);
 const COLOR_BEARING: egui::Color32 = egui::Color32::from_rgb(213, 0, 249);
+// Map overlay colours (trail / planned path / home) shared with the legend
+const COLOR_TRAIL: egui::Color32 = egui::Color32::from_rgb(30, 144, 255);
+const COLOR_PATH: egui::Color32 = egui::Color32::from_rgb(255, 140, 0);
+const COLOR_HOME: egui::Color32 = egui::Color32::from_rgb(255, 235, 59);
 
 // Draws a short compass ray from `origin` at `bearing_deg` (0 = north).
 // Used for ground track and mission bearing (heading uses the aircraft marker).
@@ -71,11 +75,42 @@ fn draw_bearing_ray(
     }
 }
 
-// Small map legend for the three direction indicators (top-right of the map).
-fn draw_map_legend(painter: &egui::Painter, map_rect: egui::Rect, show_mission: bool) {
+// Legend rows for the map overlay: directions first, then path overlays.
+// Pure so the entry list is unit-testable without a painter.
+fn map_legend_rows(
+    show_mission_bearing: bool,
+    has_trail: bool,
+    has_plan: bool,
+    has_home: bool,
+) -> Vec<(egui::Color32, &'static str)> {
     let mut rows = vec![(COLOR_HEADING, "Heading"), (COLOR_TRACK, "Ground track")];
-    if show_mission {
+    if show_mission_bearing {
         rows.push((COLOR_BEARING, "Mission bearing"));
+    }
+    if has_trail {
+        rows.push((COLOR_TRAIL, "Trail"));
+    }
+    if has_plan {
+        rows.push((COLOR_PATH, "Planned path"));
+    }
+    if has_home {
+        rows.push((COLOR_HOME, "Home"));
+    }
+    rows
+}
+
+// Small map legend for directions and path overlays (top-right of the map).
+fn draw_map_legend(
+    painter: &egui::Painter,
+    map_rect: egui::Rect,
+    show_mission: bool,
+    has_trail: bool,
+    has_plan: bool,
+    has_home: bool,
+) {
+    let rows = map_legend_rows(show_mission, has_trail, has_plan, has_home);
+    if rows.is_empty() {
+        return;
     }
     let pad = 8.0;
     let row_h = 14.0;
@@ -316,7 +351,7 @@ fn draw_breadcrumb(
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(30, 144, 255)),
+        egui::Stroke::new(2.0, COLOR_TRAIL),
     ));
 }
 
@@ -576,15 +611,11 @@ fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoin
     if projected.len() >= 2 {
         painter.add(egui::Shape::line(
             projected.clone(),
-            egui::Stroke::new(2.5, egui::Color32::from_rgb(255, 140, 0)),
+            egui::Stroke::new(2.5, COLOR_PATH),
         ));
     }
     for (i, p) in projected.iter().enumerate() {
-        painter.add(egui::Shape::circle_filled(
-            *p,
-            9.0,
-            egui::Color32::from_rgb(255, 140, 0),
-        ));
+        painter.add(egui::Shape::circle_filled(*p, 9.0, COLOR_PATH));
         painter.text(
             *p,
             egui::Align2::CENTER_CENTER,
@@ -616,6 +647,9 @@ pub struct GcsApp {
     altitude: VecDeque<[f64; 2]>,
     // Map trail of recent fixes [lat, lon], sampled by distance
     breadcrumb: VecDeque<[f64; 2]>,
+    // Latched home position [lat, lon] from the first valid GPS fix
+    // (PX4 SITL home ≈ first fix; HOME_POSITION is not yet parsed).
+    home: Option<[f64; 2]>,
     rate_checked: Instant,
     rate_last_total: u64,
     msg_per_sec: f64,
@@ -674,6 +708,7 @@ impl GcsApp {
             started: Instant::now(),
             altitude: VecDeque::new(),
             breadcrumb: VecDeque::new(),
+            home: None,
             rate_checked: Instant::now(),
             rate_last_total: 0,
             msg_per_sec: 0.0,
@@ -761,6 +796,9 @@ impl GcsApp {
                     if !self.telemetry.has_fix {
                         self.telemetry.has_fix = true;
                         self.map_memory.follow_my_position();
+                        // First valid fix is the home reference until we parse
+                        // HOME_POSITION (observed: not yet wired on SITL).
+                        self.home = Some([lat, lon]);
                     }
                     let time = self.started.elapsed().as_secs_f64();
                     // Plot series is relative altitude (AGL); skip samples
@@ -1707,6 +1745,13 @@ impl eframe::App for GcsApp {
                 if ui.button("Recenter").clicked() {
                     self.map_memory.follow_my_position();
                 }
+                if ui
+                    .button("Clear trail")
+                    .on_hover_text("Remove the breadcrumb path drawn on the map")
+                    .clicked()
+                {
+                    self.breadcrumb.clear();
+                }
             });
             let t = &self.telemetry;
             let position = lon_lat(t.lon, t.lat);
@@ -1723,6 +1768,20 @@ impl eframe::App for GcsApp {
             let painter = ui.painter_at(map.rect);
             draw_breadcrumb(&painter, &projector, &self.breadcrumb);
             draw_mission(&painter, &projector, &self.waypoints);
+            // Home marker: first valid fix (see `GcsApp::home`)
+            if let Some(home) = self.home {
+                let hp = projector.project(lon_lat(home[1], home[0]));
+                let home_pos = egui::Pos2::new(hp.x, hp.y);
+                painter.circle_filled(home_pos, 6.0, COLOR_HOME);
+                painter.circle_stroke(home_pos, 7.5, egui::Stroke::new(1.5, egui::Color32::BLACK));
+                painter.text(
+                    home_pos + egui::vec2(10.0, -6.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Home",
+                    egui::FontId::proportional(11.0),
+                    COLOR_HOME,
+                );
+            }
 
             // Three independent directions on the map (heading = aircraft marker)
             let dirs = self.direction_readout();
@@ -1747,7 +1806,14 @@ impl eframe::App for GcsApp {
                 // freeze on a stale yaw while still showing position.
                 painter.circle_filled(origin, 5.0, egui::Color32::GRAY);
             }
-            draw_map_legend(&painter, map.rect, in_auto_mission(self.last_custom_mode));
+            draw_map_legend(
+                &painter,
+                map.rect,
+                in_auto_mission(self.last_custom_mode),
+                self.breadcrumb.len() >= 2,
+                !self.waypoints.is_empty(),
+                self.home.is_some(),
+            );
 
             // Plan mode: primary click adds a waypoint, secondary removes the nearest
             if self.plan_mode {
@@ -1967,6 +2033,38 @@ mod tests {
         h.push_back([161.0, f64::NAN]);
         let pts = seconds_ago_points(&h, 161.0);
         assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+    }
+
+    #[test]
+    fn map_legend_rows_include_path_overlays_when_present() {
+        // Base directions only
+        let rows = map_legend_rows(false, false, false, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "Heading");
+        assert_eq!(rows[1].1, "Ground track");
+        // Mission bearing appears only in AUTO MISSION
+        let rows = map_legend_rows(true, false, false, false);
+        assert!(rows.iter().any(|r| r.1 == "Mission bearing"));
+        // Trail / planned path / home entries
+        let rows = map_legend_rows(false, true, true, true);
+        let names: Vec<&str> = rows.iter().map(|r| r.1).collect();
+        assert!(names.contains(&"Trail"));
+        assert!(names.contains(&"Planned path"));
+        assert!(names.contains(&"Home"));
+        assert_eq!(rows.len(), 5);
+        // Trail needs ≥2 points to be drawn — caller gates on that; empty trail
+        // must not claim a legend entry.
+        let rows = map_legend_rows(false, false, true, false);
+        assert!(!rows.iter().any(|r| r.1 == "Trail"));
+        assert!(rows.iter().any(|r| r.1 == "Planned path"));
+        // Colours match the drawn strokes
+        let rows = map_legend_rows(false, true, true, true);
+        assert!(rows.iter().any(|r| r.0 == COLOR_TRAIL && r.1 == "Trail"));
+        assert!(
+            rows.iter()
+                .any(|r| r.0 == COLOR_PATH && r.1 == "Planned path")
+        );
+        assert!(rows.iter().any(|r| r.0 == COLOR_HOME && r.1 == "Home"));
     }
 
     #[test]
