@@ -72,12 +72,11 @@ fn draw_bearing_ray(
 }
 
 // Small map legend for the three direction indicators (top-right of the map).
-fn draw_map_legend(painter: &egui::Painter, map_rect: egui::Rect) {
-    let rows = [
-        (COLOR_HEADING, "Heading"),
-        (COLOR_TRACK, "Ground track"),
-        (COLOR_BEARING, "Mission bearing"),
-    ];
+fn draw_map_legend(painter: &egui::Painter, map_rect: egui::Rect, show_mission: bool) {
+    let mut rows = vec![(COLOR_HEADING, "Heading"), (COLOR_TRACK, "Ground track")];
+    if show_mission {
+        rows.push((COLOR_BEARING, "Mission bearing"));
+    }
     let pad = 8.0;
     let row_h = 14.0;
     let width = 110.0;
@@ -328,9 +327,16 @@ enum ArmPhase {
     // true = arm, false = disarm; dialog is open
     Confirm(bool),
     // Command sent, waiting for COMMAND_ACK
-    Waiting { arm: bool, sent_at: Instant },
+    Waiting {
+        arm: bool,
+        sent_at: Instant,
+    },
     // Terminal display until the user starts something new
-    Result { arm: bool, result: ArmResult },
+    Result {
+        arm: bool,
+        result: ArmResult,
+        at: Instant,
+    },
 }
 
 // Mission upload flow: idle → MISSION_COUNT sent → answering MISSION_REQUEST* → ACK / timeout
@@ -341,7 +347,7 @@ enum MissionPhase {
     CountSent { sent_at: Instant },
     // Vehicle is pulling items; `sent` = number of MISSION_ITEM_INT answered so far
     Transferring { sent_at: Instant, sent: u16 },
-    Result(MissionResult),
+    Result { result: MissionResult, at: Instant },
     // Upload clicked with zero waypoints — surface why nothing was sent
     NoPlan,
 }
@@ -351,7 +357,7 @@ enum MissionPhase {
 enum StartPhase {
     Idle,
     Waiting { sent_at: Instant },
-    Result(MissionResult),
+    Result { result: MissionResult, at: Instant },
 }
 
 // Independent direction readouts for the sidebar (None = unavailable/stale).
@@ -374,6 +380,81 @@ fn fmt_angle(deg: Option<f64>, pos_mark: &str) -> String {
         Some(d) => format!("{d:03.0}°{pos_mark}"),
         None => "—".to_string(),
     }
+}
+
+// Command-result lines fade out over this many seconds after the ACK.
+const RESULT_FADE_SECS: f32 = 5.0;
+
+// Alpha (0–255) for a command result of age `age_secs`. Full for 0 s,
+// linear to 0 at RESULT_FADE_SECS, then hidden.
+fn result_fade_alpha(age_secs: f32) -> u8 {
+    if !age_secs.is_finite() || age_secs >= RESULT_FADE_SECS {
+        0
+    } else if age_secs <= 0.0 {
+        255
+    } else {
+        ((1.0 - age_secs / RESULT_FADE_SECS) * 255.0).round() as u8
+    }
+}
+
+// Blend a result colour with the fade alpha. None when fully faded.
+fn faded_result_color(base: egui::Color32, age_secs: f32) -> Option<egui::Color32> {
+    let a = result_fade_alpha(age_secs);
+    if a == 0 {
+        None
+    } else {
+        Some(egui::Color32::from_rgba_unmultiplied(
+            base.r(),
+            base.g(),
+            base.b(),
+            a,
+        ))
+    }
+}
+
+// Wall-clock HH:MM:SS for a result stamped at `at` (relative to `now`).
+fn result_timestamp(at: Instant, now: Instant) -> String {
+    let age = now.saturating_duration_since(at);
+    let wall = std::time::SystemTime::now()
+        .checked_sub(age)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let secs = wall
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        day / 3_600,
+        (day % 3_600) / 60,
+        day % 60
+    )
+}
+
+// Show a timestamped command result that fades out; returns false when hidden.
+fn show_fading_result(
+    ui: &mut egui::Ui,
+    base: egui::Color32,
+    text: &str,
+    at: Instant,
+    now: Instant,
+) -> bool {
+    let age = now.saturating_duration_since(at).as_secs_f32();
+    let Some(color) = faded_result_color(base, age) else {
+        return false;
+    };
+    ui.colored_label(color, format!("{text}  {}", result_timestamp(at, now)));
+    true
+}
+
+// True when HEARTBEAT.custom_mode decodes to AUTO MISSION (PX4 main=4, sub=4).
+fn in_auto_mission(custom_mode: Option<u32>) -> bool {
+    custom_mode.is_some_and(|cm| {
+        matches!(
+            flight_mode_from_custom_mode(cm),
+            crate::telemetry::FlightMode::AutoMission
+        )
+    })
 }
 
 // Draws the planned mission path and numbered waypoint markers.
@@ -607,12 +688,16 @@ impl GcsApp {
                     self.arm_phase = ArmPhase::Result {
                         arm,
                         result: arm_result,
+                        at: Instant::now(),
                     };
                 }
                 if matches!(self.start_phase, StartPhase::Waiting { .. })
                     && let Some(start_result) = mission_start_result_from_ack(command, result)
                 {
-                    self.start_phase = StartPhase::Result(start_result);
+                    self.start_phase = StartPhase::Result {
+                        result: start_result,
+                        at: Instant::now(),
+                    };
                 }
             }
             TelemetryEvent::MissionAck { result } => {
@@ -620,7 +705,10 @@ impl GcsApp {
                     self.mission_phase,
                     MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
                 ) {
-                    self.mission_phase = MissionPhase::Result(mission_result_from_ack(result));
+                    self.mission_phase = MissionPhase::Result {
+                        result: mission_result_from_ack(result),
+                        at: Instant::now(),
+                    };
                 }
             }
             TelemetryEvent::MissionRequest { seq } => {
@@ -721,14 +809,20 @@ impl GcsApp {
             return;
         }
         let Some(sysid) = self.vehicle.load() else {
-            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            self.mission_phase = MissionPhase::Result {
+                result: MissionResult::Failed,
+                at: Instant::now(),
+            };
             return;
         };
         let target = u8::try_from(sysid).unwrap_or(u8::MAX);
         let items = plan_items(&self.waypoints, self.plan_options());
         let Some(msg) = mission_item_for_request(seq, &items, target) else {
             // Out-of-range request: stop rather than loop forever
-            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            self.mission_phase = MissionPhase::Result {
+                result: MissionResult::Failed,
+                at: Instant::now(),
+            };
             return;
         };
         match send_message(&self.shared, &msg) {
@@ -740,7 +834,10 @@ impl GcsApp {
             }
             Err(e) => {
                 self.tx_error = Some(format!("mission item send: {e}"));
-                self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+                self.mission_phase = MissionPhase::Result {
+                    result: MissionResult::Failed,
+                    at: Instant::now(),
+                };
             }
         }
     }
@@ -754,7 +851,10 @@ impl GcsApp {
             return;
         }
         let Some(sysid) = self.vehicle.load() else {
-            self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+            self.mission_phase = MissionPhase::Result {
+                result: MissionResult::Failed,
+                at: Instant::now(),
+            };
             return;
         };
         let target = u8::try_from(sysid).unwrap_or(u8::MAX);
@@ -770,7 +870,10 @@ impl GcsApp {
             }
             Err(e) => {
                 self.tx_error = Some(format!("mission count send: {e}"));
-                self.mission_phase = MissionPhase::Result(MissionResult::Failed);
+                self.mission_phase = MissionPhase::Result {
+                    result: MissionResult::Failed,
+                    at: Instant::now(),
+                };
             }
         }
     }
@@ -790,7 +893,10 @@ impl GcsApp {
     // Send MAV_CMD_MISSION_START (from seq 0) after a successful upload.
     fn start_mission(&mut self) {
         let Some(sysid) = self.vehicle.load() else {
-            self.start_phase = StartPhase::Result(MissionResult::Failed);
+            self.start_phase = StartPhase::Result {
+                result: MissionResult::Failed,
+                at: Instant::now(),
+            };
             return;
         };
         let target = u8::try_from(sysid).unwrap_or(u8::MAX);
@@ -803,7 +909,10 @@ impl GcsApp {
             }
             Err(e) => {
                 self.tx_error = Some(format!("mission start send: {e}"));
-                self.start_phase = StartPhase::Result(MissionResult::Failed);
+                self.start_phase = StartPhase::Result {
+                    result: MissionResult::Failed,
+                    at: Instant::now(),
+                };
             }
         }
     }
@@ -814,7 +923,7 @@ impl GcsApp {
             MissionPhase::CountSent { sent_at } | MissionPhase::Transferring { sent_at, .. } => {
                 sent_at
             }
-            MissionPhase::Idle | MissionPhase::Result(_) | MissionPhase::NoPlan => {
+            MissionPhase::Idle | MissionPhase::Result { .. } | MissionPhase::NoPlan => {
                 if let StartPhase::Waiting { sent_at } = self.start_phase {
                     sent_at
                 } else {
@@ -824,9 +933,15 @@ impl GcsApp {
         };
         if mission_timed_out(sent_at, Instant::now()) {
             if matches!(self.start_phase, StartPhase::Waiting { .. }) {
-                self.start_phase = StartPhase::Result(MissionResult::TimedOut);
+                self.start_phase = StartPhase::Result {
+                    result: MissionResult::TimedOut,
+                    at: Instant::now(),
+                };
             } else {
-                self.mission_phase = MissionPhase::Result(MissionResult::TimedOut);
+                self.mission_phase = MissionPhase::Result {
+                    result: MissionResult::TimedOut,
+                    at: Instant::now(),
+                };
             }
         }
     }
@@ -837,6 +952,7 @@ impl GcsApp {
             self.arm_phase = ArmPhase::Result {
                 arm,
                 result: ArmResult::Failed,
+                at: Instant::now(),
             };
             return;
         };
@@ -854,6 +970,7 @@ impl GcsApp {
                 self.arm_phase = ArmPhase::Result {
                     arm,
                     result: ArmResult::Failed,
+                    at: Instant::now(),
                 };
             }
         }
@@ -867,6 +984,7 @@ impl GcsApp {
             self.arm_phase = ArmPhase::Result {
                 arm,
                 result: ArmResult::TimedOut,
+                at: Instant::now(),
             };
         }
     }
@@ -898,7 +1016,7 @@ impl GcsApp {
                     format!("Waiting for {} ACK…", if arm { "ARM" } else { "DISARM" }),
                 );
             }
-            ArmPhase::Result { arm, result } => {
+            ArmPhase::Result { arm, result, at } => {
                 let what = if arm { "Arm" } else { "Disarm" };
                 let (color, text) = match result {
                     ArmResult::Accepted => (egui::Color32::GREEN, format!("{what}: accepted")),
@@ -906,7 +1024,7 @@ impl GcsApp {
                     ArmResult::Failed => (egui::Color32::RED, format!("{what}: failed")),
                     ArmResult::TimedOut => (egui::Color32::YELLOW, format!("{what}: timeout")),
                 };
-                ui.colored_label(color, text);
+                show_fading_result(ui, color, &text, at, Instant::now());
             }
             _ => {}
         }
@@ -1021,9 +1139,15 @@ impl GcsApp {
         if can_command
             && matches!(
                 self.mission_phase,
-                MissionPhase::Result(MissionResult::Accepted)
+                MissionPhase::Result {
+                    result: MissionResult::Accepted,
+                    ..
+                }
             )
-            && matches!(self.start_phase, StartPhase::Idle | StartPhase::Result(_))
+            && matches!(
+                self.start_phase,
+                StartPhase::Idle | StartPhase::Result { .. }
+            )
             && ui
                 .button("Start mission")
                 .on_hover_text("Send MAV_CMD_MISSION_START (seq 0)")
@@ -1035,7 +1159,10 @@ impl GcsApp {
             ui.colored_label(egui::Color32::GRAY, "Mission disabled in replay");
         }
 
-        if let Some(seq) = self.mission_current {
+        // Current WP only while the vehicle is actually in AUTO MISSION
+        if in_auto_mission(self.last_custom_mode)
+            && let Some(seq) = self.mission_current
+        {
             ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Current WP: {seq}"));
         }
 
@@ -1052,7 +1179,7 @@ impl GcsApp {
                     ),
                 );
             }
-            MissionPhase::Result(result) => {
+            MissionPhase::Result { result, at } => {
                 let (color, text) = match result {
                     MissionResult::Accepted => {
                         (egui::Color32::GREEN, "Mission: accepted".to_string())
@@ -1063,7 +1190,7 @@ impl GcsApp {
                         (egui::Color32::YELLOW, "Mission: timeout".to_string())
                     }
                 };
-                ui.colored_label(color, text);
+                show_fading_result(ui, color, &text, at, Instant::now());
             }
             MissionPhase::NoPlan => {
                 ui.colored_label(
@@ -1078,7 +1205,7 @@ impl GcsApp {
             StartPhase::Waiting { .. } => {
                 ui.colored_label(egui::Color32::YELLOW, "Start: waiting for ACK…");
             }
-            StartPhase::Result(result) => {
+            StartPhase::Result { result, at } => {
                 let (color, text) = match result {
                     MissionResult::Accepted => {
                         (egui::Color32::GREEN, "Start: accepted".to_string())
@@ -1089,7 +1216,7 @@ impl GcsApp {
                         (egui::Color32::YELLOW, "Start: timeout".to_string())
                     }
                 };
-                ui.colored_label(color, text);
+                show_fading_result(ui, color, &text, at, Instant::now());
             }
             StartPhase::Idle => {}
         }
@@ -1205,26 +1332,34 @@ impl eframe::App for GcsApp {
                     ui.colored_label(COLOR_TRACK, "GROUND TRACK");
                     ui.label(fmt_angle(dirs.track, pos_mark));
                 });
-                ui.horizontal(|ui| {
-                    ui.colored_label(COLOR_BEARING, "MISSION BEARING");
-                    ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
-                });
-                match (dirs.distance_m, dirs.wp_seq) {
-                    (Some(d), Some(seq)) => {
-                        ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
+                // Mission-specific readouts only while AUTO MISSION is active
+                if in_auto_mission(self.last_custom_mode) {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(COLOR_BEARING, "MISSION BEARING");
+                        ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
+                    });
+                    match (dirs.distance_m, dirs.wp_seq) {
+                        (Some(d), Some(seq)) => {
+                            ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
+                        }
+                        (Some(d), None) => {
+                            ui.label(format!("Dist: {d:.0} m{pos_mark}"));
+                        }
+                        (None, Some(seq)) => {
+                            ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
+                        }
+                        (None, None) => {
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                "Mission bearing: — (no active WP)",
+                            );
+                        }
                     }
-                    (Some(d), None) => {
-                        ui.label(format!("Dist: {d:.0} m{pos_mark}"));
+                    if let Some((cur, total)) = dirs.progress {
+                        ui.label(format!("Mission progress: {cur}/{total}"));
                     }
-                    (None, Some(seq)) => {
-                        ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
-                    }
-                    (None, None) => {
-                        ui.colored_label(egui::Color32::GRAY, "Mission bearing: — (no active WP)");
-                    }
-                }
-                if let Some((cur, total)) = dirs.progress {
-                    ui.label(format!("Mission progress: {cur}/{total}"));
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, "No active mission");
                 }
                 match (dirs.ground_speed, dirs.vert_speed) {
                     (Some(h), Some(v)) => {
@@ -1337,7 +1472,10 @@ impl eframe::App for GcsApp {
             if pos_fresh && let Some(track) = dirs.track {
                 draw_bearing_ray(&painter, origin, track, 40.0, COLOR_TRACK, "GS");
             }
-            if pos_fresh && let Some(bearing) = dirs.mission_bearing {
+            if pos_fresh
+                && let Some(bearing) = dirs.mission_bearing
+                && in_auto_mission(self.last_custom_mode)
+            {
                 draw_bearing_ray(&painter, origin, bearing, 48.0, COLOR_BEARING, "WP");
             }
             if att_fresh {
@@ -1347,7 +1485,7 @@ impl eframe::App for GcsApp {
                 // freeze on a stale yaw while still showing position.
                 painter.circle_filled(origin, 5.0, egui::Color32::GRAY);
             }
-            draw_map_legend(&painter, map.rect);
+            draw_map_legend(&painter, map.rect, in_auto_mission(self.last_custom_mode));
 
             // Plan mode: primary click adds a waypoint, secondary removes the nearest
             if self.plan_mode {
@@ -1392,6 +1530,56 @@ impl eframe::App for GcsApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_fade_is_full_then_linear_then_hidden() {
+        assert_eq!(result_fade_alpha(0.0), 255);
+        assert_eq!(result_fade_alpha(RESULT_FADE_SECS), 0);
+        assert_eq!(result_fade_alpha(RESULT_FADE_SECS + 1.0), 0);
+        assert_eq!(result_fade_alpha(f32::NAN), 0);
+        // Mid-life: about half alpha at half the fade window
+        let mid = result_fade_alpha(RESULT_FADE_SECS * 0.5);
+        assert!((120..=135).contains(&mid), "mid alpha {mid}");
+        // Strictly decreasing while visible
+        assert!(result_fade_alpha(1.0) > result_fade_alpha(2.0));
+    }
+
+    #[test]
+    fn faded_result_color_disappears_after_window() {
+        let base = egui::Color32::GREEN;
+        assert!(faded_result_color(base, 0.0).is_some());
+        assert!(faded_result_color(base, RESULT_FADE_SECS).is_none());
+        assert!(faded_result_color(base, 99.0).is_none());
+        let c = faded_result_color(base, 0.0).expect("fresh");
+        assert_eq!((c.r(), c.g(), c.b()), (base.r(), base.g(), base.b()));
+        assert_eq!(c.a(), 255);
+    }
+
+    #[test]
+    fn result_timestamp_is_hh_mm_ss() {
+        let now = Instant::now();
+        let stamp = result_timestamp(now, now);
+        assert!(
+            stamp.len() == 8 && stamp.chars().filter(|c| *c == ':').count() == 2,
+            "got {stamp}"
+        );
+        // Older stamp still well-formed
+        let older = now - Duration::from_secs(7);
+        let s2 = result_timestamp(older, now);
+        assert_eq!(s2.len(), 8);
+    }
+
+    #[test]
+    fn auto_mission_gate_matches_observed_px4_custom_mode() {
+        // Observed on SITL: AUTO MISSION custom_mode = 67371008
+        assert!(in_auto_mission(Some(67_371_008)));
+        // AUTO LOITER = 50593792, AUTO RTL = 84148224, MANUAL = 65536
+        assert!(!in_auto_mission(Some(50_593_792)));
+        assert!(!in_auto_mission(Some(84_148_224)));
+        assert!(!in_auto_mission(Some(65_536)));
+        assert!(!in_auto_mission(None));
+        assert!(!in_auto_mission(Some(0)));
+    }
 
     #[test]
     fn heading_points_the_right_way_on_screen() {
