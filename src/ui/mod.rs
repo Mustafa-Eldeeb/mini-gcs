@@ -524,6 +524,43 @@ fn upload_enabled(
     link_connected && !replay && !uploading && wire_item_count > 0
 }
 
+// Minimum y-axis span for the altitude plot so a near-hover vehicle does not
+// draw a flat line that looks like noise.
+pub const ALT_PLOT_MIN_Y_SPAN_M: f64 = 2.0;
+// History window shown on the altitude plot x-axis (seconds ago).
+pub const ALT_PLOT_WINDOW_SECS: f64 = 60.0;
+
+// Y bounds for the altitude series: data range expanded to at least
+// `ALT_PLOT_MIN_Y_SPAN_M`. Empty/non-finite input → a default 2 m window at 0.
+fn altitude_y_bounds(values: &[f64]) -> (f64, f64) {
+    let mut iter = values.iter().copied().filter(|v| v.is_finite());
+    let Some(first) = iter.next() else {
+        return (0.0, ALT_PLOT_MIN_Y_SPAN_M);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for v in iter {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if hi - lo < ALT_PLOT_MIN_Y_SPAN_M {
+        let mid = (lo + hi) * 0.5;
+        let half = ALT_PLOT_MIN_Y_SPAN_M * 0.5;
+        (mid - half, mid + half)
+    } else {
+        (lo, hi)
+    }
+}
+
+// Rewrite absolute-time samples as "seconds ago" relative to `now`, so the
+// plot x-axis reads −60 … 0 (left = oldest, right = now).
+fn seconds_ago_points(history: &VecDeque<[f64; 2]>, now: f64) -> Vec<[f64; 2]> {
+    history
+        .iter()
+        .map(|p| [p[0] - now, p[1]])
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect()
+}
+
 // Draws the planned mission path and numbered waypoint markers.
 fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
     if waypoints.is_empty() {
@@ -726,7 +763,11 @@ impl GcsApp {
                         self.map_memory.follow_my_position();
                     }
                     let time = self.started.elapsed().as_secs_f64();
-                    push_sample(&mut self.altitude, time, alt_m);
+                    // Plot series is relative altitude (AGL); skip samples
+                    // where the autopilot did not report it.
+                    if let Some(rel) = relative_alt_m {
+                        push_sample(&mut self.altitude, time, rel);
+                    }
                     push_breadcrumb(&mut self.breadcrumb, lat, lon);
                 }
             }
@@ -1634,14 +1675,19 @@ impl eframe::App for GcsApp {
                 // Battery moved to the top of the panel (item 3)
 
                 ui.separator();
-                ui.label("Altitude AMSL (m), last 60 s");
-                let points: Vec<[f64; 2]> = self.altitude.iter().copied().collect();
+                ui.label("Relative altitude (m AGL), last 60 s");
+                let now = self.started.elapsed().as_secs_f64();
+                let points = seconds_ago_points(&self.altitude, now);
+                let y_values: Vec<f64> = points.iter().map(|p| p[1]).collect();
+                let (y_lo, y_hi) = altitude_y_bounds(&y_values);
                 Plot::new("altitude")
                     .height(180.0)
-                    .x_axis_label("t (s)")
-                    .y_axis_label("alt AMSL (m)")
+                    .x_axis_label("t (s ago)")
+                    .y_axis_label("rel alt (m)")
+                    .default_x_bounds(-ALT_PLOT_WINDOW_SECS, 0.0)
+                    .default_y_bounds(y_lo, y_hi)
                     .show(ui, |plot| {
-                        plot.line(Line::new("altitude", PlotPoints::from(points)));
+                        plot.line(Line::new("relative altitude", PlotPoints::from(points)));
                     });
             });
 
@@ -1878,6 +1924,49 @@ mod tests {
         assert!(!in_auto_mission(Some(65_536)));
         assert!(!in_auto_mission(None));
         assert!(!in_auto_mission(Some(0)));
+    }
+
+    #[test]
+    fn altitude_y_bounds_enforce_minimum_span() {
+        // Empty / all non-finite → default 2 m window at 0
+        assert_eq!(altitude_y_bounds(&[]), (0.0, ALT_PLOT_MIN_Y_SPAN_M));
+        assert_eq!(
+            altitude_y_bounds(&[f64::NAN, f64::INFINITY]),
+            (0.0, ALT_PLOT_MIN_Y_SPAN_M)
+        );
+        // Flat series (hover) expands to exactly the min span, centred
+        let (lo, hi) = altitude_y_bounds(&[10.0, 10.0, 10.0]);
+        assert!((hi - lo - ALT_PLOT_MIN_Y_SPAN_M).abs() < 1e-9);
+        assert!(((lo + hi) * 0.5 - 10.0).abs() < 1e-9);
+        // Tiny variation below min span is still expanded
+        let (lo, hi) = altitude_y_bounds(&[5.0, 5.5]);
+        assert!((hi - lo - ALT_PLOT_MIN_Y_SPAN_M).abs() < 1e-9);
+        // Wide range is left alone
+        let (lo, hi) = altitude_y_bounds(&[0.0, 12.0]);
+        assert_eq!((lo, hi), (0.0, 12.0));
+        // Non-finite values ignored
+        let (lo, hi) = altitude_y_bounds(&[f64::NAN, 1.0, 3.0, f64::NAN]);
+        assert_eq!((lo, hi), (1.0, 3.0));
+    }
+
+    #[test]
+    fn seconds_ago_points_map_history_to_negative_window() {
+        let mut h = std::collections::VecDeque::new();
+        h.push_back([100.0, 5.0]);
+        h.push_back([150.0, 7.5]);
+        h.push_back([160.0, 8.0]);
+        let pts = seconds_ago_points(&h, 160.0);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0], [-60.0, 5.0]);
+        assert_eq!(pts[1], [-10.0, 7.5]);
+        assert_eq!(pts[2], [0.0, 8.0]);
+        // x is always ≤ 0 for samples taken at or before `now`
+        assert!(pts.iter().all(|p| p[0] <= 0.0));
+        // Non-finite samples are dropped
+        h.push_back([f64::NAN, 1.0]);
+        h.push_back([161.0, f64::NAN]);
+        let pts = seconds_ago_points(&h, 161.0);
+        assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
     }
 
     #[test]
