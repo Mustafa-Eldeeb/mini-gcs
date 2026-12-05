@@ -4,30 +4,46 @@ A small desktop ground-control station written in Rust. It connects to a MAVLink
 vehicle (or PX4 SITL), shows live telemetry on a map, records a JSONL flight log,
 and can replay that log without a vehicle.
 
-![screenshot placeholder](docs/screenshot.png)
+## Screenshot
 
-> *Screenshot placeholder — drop a real capture of the running app here
-> (`docs/screenshot.png`). The UI has a left telemetry panel (link state, arm
-> controls, artificial horizon, attitude/GPS/speed/battery, altitude plot) and
-> central OpenStreetMap view with vehicle marker, breadcrumb trail, and
-> orange mission path when Plan mode is on.*
+![Mini GCS live against PX4 SITL](docs/screenshot.png)
+
+Captured live on this machine (X11 `:1`, `xwd` → PNG) while
+`./target/release/mini-gcs udpout:127.0.0.1:18570` was connected to the
+`px4-sitl` Docker container. Visible in the frame:
+
+- **Sidebar (collapsible):** battery at top (green/yellow/red by %), link state,
+  Status (ARMED + friendly mode name; Arm/Disarm, Hold/RTL), Mission
+  (plan/upload/start + live bearing/dist/progress), Attitude (horizon), Position
+  (lat/lon/alt, ground track, relative-altitude plot), Diagnostics (collapsed).
+- **Map:** vehicle marker + heading ray, blue breadcrumb trail, orange planned
+  path with numbered waypoints, yellow Home marker, Recenter / Clear trail, and
+  a legend for Trail / Planned path / Home.
+
+A second capture of the decorated window is in
+[`docs/screenshot-window.png`](docs/screenshot-window.png).
 
 ## Features
 
 - Live MAVLink link over UDP (`udpin` / `udpout`), reconnect with backoff
 - GCS heartbeat TX (1 Hz) so PX4 marks the link healthy
-- Map with vehicle marker, breadcrumb trail, one-shot follow on first GPS fix, Recenter button
+- Map with vehicle marker, breadcrumb trail, one-shot follow on first GPS fix, Recenter / Clear trail buttons
+- Map legend: heading, ground track, mission bearing, trail, planned path, Home
 - Arrival-timestamped events (queue backlog cannot fake `LINK LOST`)
 - JSONL flight logging to `logs/flight-<unix>.jsonl` + `--replay` mode
-- Arm / disarm with confirmation dialog and `COMMAND_ACK` result
-- ARMED/DISARMED from `HEARTBEAT.base_mode` (SAFETY_ARMED bit; observed PX4 29 / 157)
-- Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise)
+- Arm / disarm with confirmation dialog and `COMMAND_ACK` result (stronger confirm when airborne)
+- HOLD / RTL safety buttons (`MAV_CMD_DO_SET_MODE` → AUTO LOITER / AUTO RTL) with real ACK
+- ARMED/DISARMED from `HEARTBEAT.base_mode` (SAFETY_ARMED bit; observed PX4 29 / 157) — raw value in tooltip only
+- Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise) — raw value in tooltip
 - Artificial horizon (roll/pitch attitude indicator) with stale/unknown state
-- Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS`
+- Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS` (colour-coded)
+- Relative-altitude plot (AGL, last 60 s, min 2 m y-span, x = seconds ago)
+- Collapsible sidebar sections: Status / Mission / Attitude / Position / Diagnostics
 - Mission planning: left-click to add waypoints at the chosen AGL altitude (1–500 m, default 50 m), right-click to remove nearest
 - Optional takeoff + RTL mission items (`Plan` form toggles) and configurable mission altitude
-- Mission upload: `MISSION_COUNT` → answer `MISSION_REQUEST_INT` with `MISSION_ITEM_INT` → `MISSION_ACK` (accepted / denied / failed / timeout)
+- Mission upload: `MISSION_COUNT` → answer `MISSION_REQUEST_INT` with `MISSION_ITEM_INT` → `MISSION_ACK` (accepted / denied / failed / timeout); Upload disabled at 0 WP
 - **Start mission** after an accepted upload: `COMMAND_LONG` `MAV_CMD_MISSION_START` → `COMMAND_ACK`; live `MISSION_CURRENT` shows the active waypoint
+- Mission readouts (bearing / dist / progress) only while AUTO MISSION is active; command results fade after 5 s
 - Bounded UI channel with per-kind drop counters (never blocks the receiver)
 
 ## Requirements
@@ -159,5 +175,6 @@ cargo test px4_sitl_mission_start -- --ignored
 - **JSONL/replay were added in this branch** (they did not exist in the original code).
 - **CI not executed on GitHub in this environment** — the workflow is written and
   the same three commands pass locally; Actions itself was not run here.
-- **No screenshot yet** — placeholder path only.
+- **Home marker is the first valid GPS fix**, not a parsed `HOME_POSITION`
+  message (that MAVLink message is not yet wired on SITL).
 - Map tiles require network access (OpenStreetMap via `walkers`).
