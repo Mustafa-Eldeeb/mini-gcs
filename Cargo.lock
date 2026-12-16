@@ -2468,6 +2468,8 @@ dependencies = [
  "eframe",
  "egui_plot",
  "mavlink",
+ "serde",
+ "serde_json",
  "walkers",
 ]
 
