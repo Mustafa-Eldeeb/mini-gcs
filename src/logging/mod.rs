@@ -1,11 +1,11 @@
-use crate::mavlink::forward;
-use crate::telemetry::{Event, SharedLatest, Stats, TelemetryEvent, TransportEvent};
+use crate::ids::{EndpointId, Scope, VehicleKey};
+use crate::runtime::forward;
+use crate::telemetry::{Event, LatestStore, Stats, TelemetryEvent, TransportEvent};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,6 +87,56 @@ impl Drop for LogWriter {
     }
 }
 
+// Message sent to the log thread.
+enum LogMsg {
+    Event(TelemetryEvent),
+    Shutdown,
+}
+
+/// Cloneable handle to the dedicated log thread. `write` is a channel send —
+/// the caller (a transport task) never blocks on disk — and `shutdown` flushes
+/// the file and joins the thread so nothing is lost on exit.
+#[derive(Clone)]
+pub struct LogHandle {
+    tx: mpsc::Sender<LogMsg>,
+    join: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+}
+
+impl LogHandle {
+    pub fn write(&self, kind: &TelemetryEvent) {
+        // A closed log thread must never stop telemetry.
+        let _ = self.tx.send(LogMsg::Event(kind.clone()));
+    }
+
+    // Asks the writer to stop, then waits for it to flush. Idempotent.
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(LogMsg::Shutdown);
+        let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = join {
+            let _ = handle.join();
+        }
+    }
+}
+
+// Moves a [`LogWriter`] onto its own OS thread and returns the handle used to
+// feed it. Dropping every handle also ends the thread (flush on drop).
+pub fn spawn_writer(writer: LogWriter) -> LogHandle {
+    let (tx, rx) = mpsc::channel::<LogMsg>();
+    let join = thread::spawn(move || {
+        let mut writer = writer;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                LogMsg::Event(kind) => writer.write(&kind),
+                LogMsg::Shutdown => break,
+            }
+        }
+    });
+    LogHandle {
+        tx,
+        join: Arc::new(Mutex::new(Some(join))),
+    }
+}
+
 // Parses one JSONL line; damaged lines yield None (skipped by the reader).
 pub fn parse_line(line: &str) -> Option<LogRecord> {
     serde_json::from_str(line).ok()
@@ -106,6 +156,18 @@ pub fn load_records(path: &Path) -> io::Result<Vec<LogRecord>> {
     Ok(records)
 }
 
+// Recorded logs do not store the sender's system id, so replayed telemetry is
+// attributed to one synthetic vehicle on the synthetic replay endpoint, while
+// link-level records stay endpoint-scoped exactly like live ones.
+fn scope_for(kind: &TelemetryEvent) -> Scope {
+    match kind {
+        TelemetryEvent::Transport(_) | TelemetryEvent::TxError(_) => {
+            Scope::endpoint(EndpointId::REPLAY)
+        }
+        _ => Scope::vehicle(VehicleKey::REPLAY),
+    }
+}
+
 // Replays a log into the UI at the recorded inter-event gaps, looping
 // forever. Each event is re-stamped with Instant::now() so the UI ages data
 // from replay time, not from the recording. Returns false if the channel closed.
@@ -113,7 +175,7 @@ pub fn replay_once(
     records: &[LogRecord],
     tx: &mpsc::SyncSender<Event>,
     stats: &Stats,
-    latest: &SharedLatest,
+    latest: &LatestStore,
 ) -> bool {
     let Some(first) = records.first() else {
         return true;
@@ -126,6 +188,7 @@ pub fn replay_once(
             thread::sleep(Duration::from_millis(delay));
         }
         let event = Event {
+            scope: scope_for(&record.kind),
             received_at: Instant::now(),
             kind: record.kind.clone(),
         };
@@ -141,23 +204,29 @@ pub fn spawn_replayer(
     path: PathBuf,
     tx: mpsc::SyncSender<Event>,
     stats: Arc<Stats>,
-    latest: Arc<SharedLatest>,
+    latest: Arc<LatestStore>,
 ) {
     thread::spawn(move || {
         let records = match load_records(&path) {
             Ok(r) if !r.is_empty() => r,
             Ok(_) => {
-                let event = Event::now(TelemetryEvent::Transport(TransportEvent::Failed(format!(
-                    "replay log empty: {}",
-                    path.display()
-                ))));
+                let event = Event::now(
+                    Scope::endpoint(EndpointId::REPLAY),
+                    TelemetryEvent::Transport(TransportEvent::Failed(format!(
+                        "replay log empty: {}",
+                        path.display()
+                    ))),
+                );
                 let _ = forward(&tx, event, &stats, &latest);
                 return;
             }
             Err(e) => {
-                let event = Event::now(TelemetryEvent::Transport(TransportEvent::Failed(format!(
-                    "replay open failed: {e}"
-                ))));
+                let event = Event::now(
+                    Scope::endpoint(EndpointId::REPLAY),
+                    TelemetryEvent::Transport(TransportEvent::Failed(format!(
+                        "replay open failed: {e}"
+                    ))),
+                );
                 let _ = forward(&tx, event, &stats, &latest);
                 return;
             }
@@ -169,6 +238,7 @@ pub fn spawn_replayer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::VehicleKey;
     use std::time::Instant;
 
     #[test]
@@ -209,6 +279,53 @@ mod tests {
             parse_line(&serde_json::to_string(&tr).unwrap()).unwrap(),
             tr
         );
+    }
+
+    #[test]
+    fn log_handle_writes_off_thread_and_shutdown_flushes() {
+        let path =
+            std::env::temp_dir().join(format!("mini-gcs-handle-{}.jsonl", std::process::id()));
+        let writer = LogWriter::create_at(&path).expect("create log");
+        let handle = spawn_writer(writer);
+        for i in 0..5u8 {
+            handle.write(&TelemetryEvent::Heartbeat {
+                base_mode: Some(i),
+                custom_mode: Some(u32::from(i)),
+            });
+        }
+        // shutdown joins the thread, so the records are on disk by now
+        handle.shutdown();
+        handle.shutdown(); // idempotent
+        let records = load_records(&path).expect("read log");
+        let _ = fs::remove_file(&path);
+        assert_eq!(records.len(), 5);
+        assert!(matches!(
+            records[0].kind,
+            TelemetryEvent::Heartbeat {
+                base_mode: Some(0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn dropping_every_handle_ends_the_writer_thread() {
+        let path = std::env::temp_dir().join(format!("mini-gcs-drop-{}.jsonl", std::process::id()));
+        let writer = LogWriter::create_at(&path).expect("create log");
+        let handle = spawn_writer(writer);
+        handle.write(&TelemetryEvent::Transport(TransportEvent::Up));
+        drop(handle);
+        // The writer exits on channel close and flushes in Drop; wait for it by
+        // polling the file until the record appears.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if load_records(&path).map(|r| !r.is_empty()).unwrap_or(false) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "log never flushed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -274,7 +391,7 @@ mod tests {
         ];
         let (tx, rx) = mpsc::sync_channel(16);
         let stats = Stats::default();
-        let latest = SharedLatest::default();
+        let latest = LatestStore::default();
         let started = Instant::now();
         assert!(replay_once(&records, &tx, &stats, &latest));
         drop(tx);
@@ -296,9 +413,13 @@ mod tests {
                 custom_mode: None,
             }
         );
-        let att = latest.attitude().expect("attitude coalesced into latest");
+        let att = latest
+            .attitude(VehicleKey::REPLAY)
+            .expect("attitude coalesced into latest");
         assert!(matches!(att.kind, TelemetryEvent::Attitude { .. }));
-        let pos = latest.position().expect("position coalesced into latest");
+        let pos = latest
+            .position(VehicleKey::REPLAY)
+            .expect("position coalesced into latest");
         assert!(matches!(pos.kind, TelemetryEvent::Position { .. }));
         // Recorded gaps: 40 + 40 = 80 ms of sleep (allow a little slack the other way only)
         assert!(
@@ -348,7 +469,7 @@ mod tests {
     fn empty_records_replay_returns_true_immediately() {
         let (tx, rx) = mpsc::sync_channel(4);
         let stats = Stats::default();
-        let latest = SharedLatest::default();
+        let latest = LatestStore::default();
         assert!(replay_once(&[], &tx, &stats, &latest));
         drop(tx);
         assert!(rx.recv().is_err());
@@ -377,5 +498,119 @@ mod tests {
             span >= 15_000,
             "sample should span at least 15 s, got {span} ms"
         );
+    }
+
+    fn temp_log(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("mini-gcs-{name}-{}.jsonl", std::process::id()))
+    }
+
+    #[test]
+    fn spawn_replayer_replays_records_in_order_until_the_ui_goes_away() {
+        let path = temp_log("replay-happy");
+        let records = [
+            LogRecord {
+                t_ms: 0,
+                kind: TelemetryEvent::Heartbeat {
+                    base_mode: Some(29),
+                    custom_mode: Some(50593792),
+                },
+            },
+            LogRecord {
+                t_ms: 5,
+                kind: TelemetryEvent::Battery {
+                    voltage_mv: 16200,
+                    remaining_pct: 99,
+                    current_ca: -1,
+                },
+            },
+            LogRecord {
+                t_ms: 10,
+                kind: TelemetryEvent::MissionCurrent { seq: 3 },
+            },
+        ];
+        let mut body = String::new();
+        for record in &records {
+            body.push_str(&serde_json::to_string(record).expect("serialize record"));
+            body.push('\n');
+        }
+        fs::write(&path, body).expect("write replay log");
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let stats = Arc::new(Stats::default());
+        let latest = Arc::new(LatestStore::default());
+        spawn_replayer(path.clone(), tx, Arc::clone(&stats), Arc::clone(&latest));
+
+        // The first cycle arrives in order; the loop then restarts the file,
+        // so only the first `records.len()` events are asserted.
+        let mut seen = Vec::new();
+        for _ in records {
+            let ev = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("replayed event");
+            assert_eq!(ev.scope, Scope::vehicle(VehicleKey::REPLAY));
+            seen.push(ev.kind);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                TelemetryEvent::Heartbeat {
+                    base_mode: Some(29),
+                    custom_mode: Some(50593792),
+                },
+                TelemetryEvent::Battery {
+                    voltage_mv: 16200,
+                    remaining_pct: 99,
+                    current_ca: -1,
+                },
+                TelemetryEvent::MissionCurrent { seq: 3 },
+            ]
+        );
+
+        // Consumer gone: the replay loop stops on its next send.
+        drop(rx);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spawn_replayer_reports_a_missing_file_as_a_failed_transport_event() {
+        let path = temp_log("replay-missing");
+        let _ = fs::remove_file(&path);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let stats = Arc::new(Stats::default());
+        let latest = Arc::new(LatestStore::default());
+        spawn_replayer(path, tx, Arc::clone(&stats), Arc::clone(&latest));
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("failure event");
+        assert_eq!(ev.scope, Scope::endpoint(EndpointId::REPLAY));
+        match ev.kind {
+            TelemetryEvent::Transport(TransportEvent::Failed(msg)) => {
+                assert!(msg.contains("replay open failed"), "got: {msg}");
+            }
+            other => panic!("expected transport failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_replayer_reports_an_empty_file_as_a_failed_transport_event() {
+        let path = temp_log("replay-empty");
+        fs::write(&path, "").expect("write empty log");
+        let (tx, rx) = mpsc::sync_channel(8);
+        let stats = Arc::new(Stats::default());
+        let latest = Arc::new(LatestStore::default());
+        spawn_replayer(path.clone(), tx, Arc::clone(&stats), Arc::clone(&latest));
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("failure event");
+        assert_eq!(ev.scope, Scope::endpoint(EndpointId::REPLAY));
+        match ev.kind {
+            TelemetryEvent::Transport(TransportEvent::Failed(msg)) => {
+                assert!(msg.contains("replay log empty"), "got: {msg}");
+            }
+            other => panic!("expected transport failure, got {other:?}"),
+        }
+        let _ = fs::remove_file(&path);
     }
 }

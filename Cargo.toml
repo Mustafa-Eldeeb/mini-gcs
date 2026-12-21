@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 eframe = "0.37"
-mavlink = "0.21.0"
+# tokio feature: async Connection (connect_async / recv / send) used by transport
+mavlink = { version = "0.21.0", features = ["tokio"] }
+# Shared runtime for transport tasks, timers and graceful shutdown
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 walkers = "0.63"
 egui_plot = "0.38.0"
 # serde/serde_json: JSONL flight-log format for record + --replay (task requirement)

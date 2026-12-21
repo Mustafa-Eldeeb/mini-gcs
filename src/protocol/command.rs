@@ -1,37 +1,5 @@
+use crate::commands::{ArmResult, ModeResult, SafetyMode};
 use mavlink::dialects::common::{COMMAND_LONG_DATA, MavCmd, MavMessage, MavResult};
-
-// How long the UI waits for a COMMAND_ACK before declaring a timeout
-pub const ARM_ACK_TIMEOUT_MS: u64 = 3_000;
-
-// Outcome of an arm/disarm attempt, as shown in the UI
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArmResult {
-    Accepted,
-    // MAV_RESULT_DENIED / TEMPORARILY_REJECTED: not allowed right now
-    Denied,
-    // UNSUPPORTED / FAILED / anything else non-accepted
-    Failed,
-    // No COMMAND_ACK within ARM_ACK_TIMEOUT_MS
-    TimedOut,
-}
-
-// Safety mode change (HOLD / RTL) requested by the operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafetyMode {
-    // AUTO LOITER — hold position (PX4 main=4, sub=3)
-    Hold,
-    // AUTO RTL — return to launch (PX4 main=4, sub=5)
-    Rtl,
-}
-
-// Outcome of a DO_SET_MODE attempt (same ACK vocabulary as arm).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModeResult {
-    Accepted,
-    Denied,
-    Failed,
-    TimedOut,
-}
 
 // Builds MAV_CMD_COMPONENT_ARM_DISARM as COMMAND_LONG.
 // param1: 1 = arm, 0 = disarm. Pure — no connection involved.
@@ -102,11 +70,6 @@ pub fn mode_result_from_ack(command: u16, result: u8) -> Option<ModeResult> {
         r if r == MavResult::MAV_RESULT_TEMPORARILY_REJECTED as u8 => ModeResult::Denied,
         _ => ModeResult::Failed,
     })
-}
-
-// True when `sent_at` is old enough that we should give up waiting for an ACK
-pub fn ack_timed_out(sent_at: std::time::Instant, now: std::time::Instant) -> bool {
-    now.duration_since(sent_at) >= std::time::Duration::from_millis(ARM_ACK_TIMEOUT_MS)
 }
 
 #[cfg(test)]
@@ -206,19 +169,5 @@ mod tests {
             arm_result_from_ack(16, MavResult::MAV_RESULT_ACCEPTED as u8),
             None
         );
-    }
-
-    #[test]
-    fn ack_timeout_uses_three_seconds() {
-        let sent = std::time::Instant::now();
-        assert!(!ack_timed_out(sent, sent));
-        assert!(!ack_timed_out(
-            sent,
-            sent + std::time::Duration::from_millis(2_999)
-        ));
-        assert!(ack_timed_out(
-            sent,
-            sent + std::time::Duration::from_millis(3_000)
-        ));
     }
 }
