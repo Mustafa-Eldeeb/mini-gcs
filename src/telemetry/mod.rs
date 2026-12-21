@@ -1,8 +1,9 @@
+use crate::ids::{Scope, VehicleKey};
 use mavlink::dialects::common::MavMessage;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -343,25 +344,29 @@ pub enum TransportEvent {
 }
 
 // Transport state as remembered by the UI
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum TransportState {
+    #[default]
     Connecting,
     Up,
     Reconnecting,
     Failed,
 }
 
-// An event together with the time the receiver thread saw it, so the UI can
-// compute ages from real arrival times instead of when the queue was drained.
+// An event together with where it belongs (a vehicle or the link itself) and
+// the time the producer thread saw it, so the UI can compute ages from real
+// arrival times instead of when the queue was drained.
 #[derive(Clone)]
 pub struct Event {
+    pub scope: Scope,
     pub received_at: Instant,
     pub kind: TelemetryEvent,
 }
 
 impl Event {
-    pub fn now(kind: TelemetryEvent) -> Self {
+    pub fn now(scope: Scope, kind: TelemetryEvent) -> Self {
         Self {
+            scope,
             received_at: Instant::now(),
             kind,
         }
@@ -369,46 +374,65 @@ impl Event {
 }
 
 // High-frequency streams (Attitude, Position ~50 Hz each) use latest-value
-// storage instead of the bounded mpsc queue. Overwriting an old sample is
+// storage instead of the bounded mpsc queue, keyed per vehicle so one
+// vehicle's stream can never overwrite another's. Overwriting an old sample is
 // coalescing, not packet loss: the UI only needs the newest attitude/position.
 // Discrete events (acks, mission, transport) stay on the channel so they are
 // never silently replaced by a newer sample of the same kind.
 #[derive(Default)]
-pub struct SharedLatest {
-    attitude: Mutex<Option<Event>>,
-    position: Mutex<Option<Event>>,
+pub struct LatestStore {
+    slots: Mutex<HashMap<VehicleKey, LatestSlot>>,
 }
 
-impl SharedLatest {
+#[derive(Default, Clone)]
+struct LatestSlot {
+    attitude: Option<Event>,
+    position: Option<Event>,
+}
+
+impl LatestStore {
     pub fn store(&self, event: Event) {
-        match event.kind {
-            TelemetryEvent::Attitude { .. } => {
-                *self.attitude.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
-            }
-            TelemetryEvent::Position { .. } => {
-                *self.position.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
-            }
-            // Non-latest kinds are not stored here
-            _ => {}
+        let Scope::Vehicle(key) = event.scope else {
+            return;
+        };
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.entry(key).or_default();
+        if matches!(event.kind, TelemetryEvent::Attitude { .. }) {
+            slot.attitude = Some(event);
+        } else if matches!(event.kind, TelemetryEvent::Position { .. }) {
+            slot.position = Some(event);
         }
     }
 
-    pub fn attitude(&self) -> Option<Event> {
-        self.attitude
+    pub fn attitude(&self, key: VehicleKey) -> Option<Event> {
+        self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .get(&key)?
+            .attitude
             .clone()
     }
 
-    pub fn position(&self) -> Option<Event> {
-        self.position
+    pub fn position(&self, key: VehicleKey) -> Option<Event> {
+        self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .get(&key)?
+            .position
             .clone()
+    }
+
+    /// Drops the coalesced slots of a vehicle that has gone away for good.
+    #[allow(dead_code)]
+    pub fn forget(&self, key: VehicleKey) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 }
 
-// True when the event should go through SharedLatest rather than the queue.
+// True when the event should go through LatestStore rather than the queue.
 pub fn is_latest_value_kind(kind: &TelemetryEvent) -> bool {
     matches!(
         kind,
@@ -448,29 +472,6 @@ impl Stats {
             _ => {
                 self.dropped_other.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-}
-
-// Vehicle system id learned from inbound heartbeats (0 = not seen yet).
-// Shared between the receiver thread and the UI for command targeting.
-#[derive(Default)]
-pub struct VehicleId {
-    pub sysid: AtomicU32,
-}
-
-impl VehicleId {
-    pub fn store_from_heartbeat(&self, sysid: u32) {
-        // Keep the first real vehicle id; ignore looped-back GCS frames and 0
-        if sysid != 0 && sysid != GCS_SYSTEM_ID as u32 && self.sysid.load(Ordering::Relaxed) == 0 {
-            self.sysid.store(sysid, Ordering::Relaxed);
-        }
-    }
-
-    pub fn load(&self) -> Option<u32> {
-        match self.sysid.load(Ordering::Relaxed) {
-            0 => None,
-            id => Some(id),
         }
     }
 }
@@ -963,21 +964,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn vehicle_id_ignores_gcs_and_zero() {
-        let v = VehicleId::default();
-        assert_eq!(v.load(), None);
-        v.store_from_heartbeat(0);
-        assert_eq!(v.load(), None);
-        v.store_from_heartbeat(GCS_SYSTEM_ID as u32);
-        assert_eq!(v.load(), None);
-        v.store_from_heartbeat(1);
-        assert_eq!(v.load(), Some(1));
-        // First real id stays stable
-        v.store_from_heartbeat(2);
-        assert_eq!(v.load(), Some(1));
     }
 
     #[test]
