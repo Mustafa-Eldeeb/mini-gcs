@@ -1,62 +1,108 @@
+mod app;
+mod commands;
+mod ids;
 mod logging;
-mod mavlink;
+mod mission;
 mod navigation;
+mod protocol;
+mod runtime;
 mod telemetry;
+mod transport;
 mod ui;
+mod vehicle;
 
+use app::{CliArgs, parse_cli};
+use ids::EndpointId;
 use logging::LogWriter;
-use mavlink::{CHANNEL_CAPACITY, CliArgs, SharedConn, parse_cli, spawn_receiver, spawn_sender};
+use runtime::{CHANNEL_CAPACITY, Shutdown};
 use std::path::Path;
-use std::sync::{Arc, mpsc};
-use telemetry::{SharedLatest, Stats, VehicleId};
+use std::sync::{Arc, Mutex, mpsc};
+use telemetry::{LatestStore, Stats};
+use transport::{Links, spawn_receiver, spawn_sender};
 use ui::GcsApp;
 
 fn main() -> eframe::Result<()> {
     let args = parse_cli(std::env::args());
-    let CliArgs { endpoint, replay } = args;
+    let CliArgs { endpoints, replay } = args;
 
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let stats = Arc::new(Stats::default());
-    let shared = Arc::new(SharedConn::default());
-    let vehicle = Arc::new(VehicleId::default());
-    let latest = Arc::new(SharedLatest::default());
+    let latest = Arc::new(LatestStore::default());
+    // One signal for every background task: transport links, log writer.
+    let shutdown = Arc::new(Shutdown::new());
+    // One connection slot per endpoint; commands route by the vehicle's key.
+    let links = Links::default();
+
+    // Command service: the single place that builds and sends MAVLink
+    // commands. The UI only posts requests and reads the shared state.
+    let (requests_tx, requests_rx) = mpsc::channel();
+    let command_state = Arc::new(Mutex::new(commands::State::default()));
+    let service_links = links.clone();
+    app::spawn_service(
+        Arc::new(move |key, msg| service_links.send(key, msg)),
+        tx.clone(),
+        Arc::clone(&stats),
+        Arc::clone(&latest),
+        Arc::clone(&command_state),
+        requests_rx,
+    );
 
     let replay_mode = replay.is_some();
     if let Some(path) = replay {
         // Replay: feed the UI from a log; no live link, no GCS heartbeat TX.
         logging::spawn_replayer(path.into(), tx, Arc::clone(&stats), Arc::clone(&latest));
     } else {
-        // Live mode: log to logs/flight-<unix>.jsonl if the directory is writable.
-        let log = LogWriter::create_default(Path::new("logs")).ok();
-        spawn_receiver(
-            tx.clone(),
-            Arc::clone(&stats),
-            Arc::clone(&shared),
-            Arc::clone(&vehicle),
-            endpoint,
-            log,
-            Arc::clone(&latest),
-        );
-        spawn_sender(
-            Arc::clone(&shared),
-            tx,
-            Arc::clone(&stats),
-            Arc::clone(&latest),
-        );
+        // Live mode: log to logs/flight-<unix>.jsonl if the directory is
+        // writable, then start one link per configured endpoint. Endpoint ids
+        // run 0..=254; 255 is reserved for --replay.
+        let log = LogWriter::create_default(Path::new("logs"))
+            .ok()
+            .map(logging::spawn_writer);
+        if let Some(handle) = log.clone() {
+            shutdown.on_shutdown(move || handle.shutdown());
+        }
+        for (index, address) in endpoints.iter().enumerate() {
+            let id = EndpointId(u8::try_from(index).unwrap_or(u8::MAX - 1));
+            let shared = links.entry(id);
+            spawn_receiver(
+                tx.clone(),
+                Arc::clone(&stats),
+                Arc::clone(&shared),
+                id,
+                address.clone(),
+                log.clone(),
+                Arc::clone(&latest),
+                Arc::clone(&shutdown),
+            );
+            spawn_sender(
+                shared,
+                tx.clone(),
+                Arc::clone(&stats),
+                Arc::clone(&latest),
+                id,
+                Arc::clone(&shutdown),
+            );
+        }
     }
 
     eframe::run_native(
         "Mini GCS",
-        eframe::NativeOptions::default(),
+        eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([1600.0, 900.0])
+                .with_min_inner_size([1100.0, 650.0]),
+            ..Default::default()
+        },
         Box::new(move |cc| {
             Ok(Box::new(GcsApp::new(
                 rx,
                 stats,
                 cc.egui_ctx.clone(),
                 replay_mode,
-                shared,
-                vehicle,
+                requests_tx,
+                command_state,
                 latest,
+                Arc::clone(&shutdown),
             )))
         }),
     )
@@ -65,10 +111,32 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mavlink::ArmResult;
+    use crate::commands::ArmResult;
+    use crate::ids::VehicleKey;
+    use crate::transport::SharedConn;
     use std::thread;
     use std::time::{Duration, Instant};
     use telemetry::{Event, LinkState, TelemetryEvent, TransportEvent, TransportState, link_state};
+
+    // Waits for the first vehicle heartbeat on the event channel and returns
+    // the routing key carried by its scope (endpoint + system id).
+    fn wait_for_vehicle_key(rx: &mpsc::Receiver<Event>, timeout: Duration) -> Option<VehicleKey> {
+        let deadline = Instant::now() + timeout;
+        let mut key = None;
+        while key.is_none() && Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv()
+                && matches!(ev.kind, TelemetryEvent::Heartbeat { .. })
+                && let Some(found) = ev.scope.key()
+                && found.is_commandable()
+            {
+                key = Some(found);
+            }
+            if key.is_none() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        key
+    }
 
     // --- PX4 SITL integration (ignored; needs docker container `px4-sitl`) ---
     //
@@ -174,20 +242,27 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
         let rx_before = px4_gcs_rx_count();
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
             None,
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats), Arc::clone(&latest));
+        spawn_sender(
+            shared,
+            tx,
+            Arc::clone(&stats),
+            Arc::clone(&latest),
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
+        );
 
         // 1) PX4 heartbeats must reach the GCS event channel
         assert!(
@@ -209,11 +284,13 @@ mod tests {
         );
 
         // 3) Vehicle position/attitude streams (configured at 50 Hz on this link)
-        //    Attitude/Position use SharedLatest, not the channel.
+        //    Attitude/Position use LatestStore (keyed by vehicle), not the channel.
+        let vehicle = wait_for_vehicle_key(&rx, Duration::from_secs(5))
+            .expect("no vehicle heartbeat before position wait");
         let pos_deadline = Instant::now() + Duration::from_secs(10);
         let mut saw_pos = false;
         while Instant::now() < pos_deadline && !saw_pos {
-            saw_pos = latest.position().is_some();
+            saw_pos = latest.position(vehicle).is_some();
             if !saw_pos {
                 thread::sleep(Duration::from_millis(100));
             }
@@ -277,7 +354,8 @@ mod tests {
     #[test]
     #[ignore = "requires running docker container px4-sitl (--network host)"]
     fn px4_sitl_arm_command_ack() {
-        use crate::mavlink::{arm_disarm_message, arm_result_from_ack, send_message};
+        use crate::protocol::{arm_disarm_message, arm_result_from_ack};
+        use crate::transport::send_message;
 
         assert!(
             container_running("px4-sitl"),
@@ -287,39 +365,30 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(telemetry::VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
             None,
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
         spawn_sender(
             Arc::clone(&shared),
             tx,
             Arc::clone(&stats),
             Arc::clone(&latest),
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
         );
 
-        // Wait until we know the vehicle sysid from a heartbeat
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while vehicle.load().is_none() && Instant::now() < deadline {
-            while let Ok(ev) = rx.try_recv() {
-                if matches!(ev.kind, TelemetryEvent::Heartbeat { .. }) {
-                    // sysid is stored by the receiver; just keep draining
-                }
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let sysid = vehicle
-            .load()
-            .expect("no vehicle heartbeat before arm test");
-        let target = u8::try_from(sysid).expect("sysid fits u8");
+        let target = wait_for_vehicle_key(&rx, Duration::from_secs(15))
+            .expect("no vehicle heartbeat before arm test")
+            .sysid;
         println!("PX4 sysid = {target}");
 
         // Helper: send arm/disarm and wait for matching COMMAND_ACK
@@ -370,9 +439,9 @@ mod tests {
     #[test]
     #[ignore = "requires running docker container px4-sitl (--network host)"]
     fn px4_sitl_safety_mode_ack() {
-        use crate::mavlink::{
-            ModeResult, SafetyMode, mode_result_from_ack, send_message, set_mode_message,
-        };
+        use crate::commands::{ModeResult, SafetyMode};
+        use crate::protocol::{mode_result_from_ack, set_mode_message};
+        use crate::transport::send_message;
 
         assert!(
             container_running("px4-sitl"),
@@ -382,36 +451,30 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(telemetry::VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
             None,
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
         spawn_sender(
             Arc::clone(&shared),
             tx,
             Arc::clone(&stats),
             Arc::clone(&latest),
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while vehicle.load().is_none() && Instant::now() < deadline {
-            while let Ok(ev) = rx.try_recv() {
-                let _ = ev;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        let sysid = vehicle
-            .load()
-            .expect("no vehicle heartbeat before safety-mode test");
-        let target = u8::try_from(sysid).expect("sysid fits u8");
+        let target = wait_for_vehicle_key(&rx, Duration::from_secs(15))
+            .expect("no vehicle heartbeat before safety-mode test")
+            .sysid;
         println!("PX4 sysid = {target}");
 
         let try_mode = |mode: SafetyMode| -> Option<ModeResult> {
@@ -463,10 +526,11 @@ mod tests {
     #[test]
     #[ignore = "requires running docker container px4-sitl (--network host)"]
     fn px4_sitl_mission_upload() {
-        use crate::mavlink::{
-            PlanOptions, Waypoint, mission_count_message, mission_item_for_request,
-            mission_result_from_ack, plan_items, send_message,
+        use crate::mission::{PlanOptions, Waypoint, plan_items};
+        use crate::protocol::{
+            mission_count_message, mission_item_for_request, mission_result_from_ack,
         };
+        use crate::transport::send_message;
 
         assert!(
             container_running("px4-sitl"),
@@ -476,35 +540,30 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(telemetry::VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
             None,
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
         spawn_sender(
             Arc::clone(&shared),
             tx,
             Arc::clone(&stats),
             Arc::clone(&latest),
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
         );
 
-        // Wait for vehicle sysid
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while vehicle.load().is_none() && Instant::now() < deadline {
-            while rx.try_recv().is_ok() {}
-            thread::sleep(Duration::from_millis(50));
-        }
-        let sysid = vehicle
-            .load()
-            .expect("no vehicle heartbeat before mission test");
-        let target = u8::try_from(sysid).expect("sysid fits u8");
+        let target = wait_for_vehicle_key(&rx, Duration::from_secs(15))
+            .expect("no vehicle heartbeat before mission test")
+            .sysid;
         println!("PX4 sysid = {target}");
 
         // Two waypoints near the SITL default home (Zurich area), 50 m AGL
@@ -560,7 +619,7 @@ mod tests {
         println!("MISSION_ACK raw={raw} mapped={mapped:?}");
         assert_eq!(
             mapped,
-            crate::mavlink::MissionResult::Accepted,
+            crate::mission::MissionResult::Accepted,
             "expected MAV_MISSION_ACCEPTED (0) from PX4, got raw={raw}"
         );
         // PX4 must have pulled both items in order (possibly with retries)
@@ -592,11 +651,12 @@ mod tests {
     #[test]
     #[ignore = "requires running docker container px4-sitl (--network host)"]
     fn px4_sitl_mission_start() {
-        use crate::mavlink::{
-            PlanOptions, Waypoint, mission_count_message, mission_item_for_request,
-            mission_result_from_ack, mission_start_message, mission_start_result_from_ack,
-            plan_items, send_message,
+        use crate::mission::{PlanOptions, Waypoint, plan_items};
+        use crate::protocol::{
+            mission_count_message, mission_item_for_request, mission_result_from_ack,
+            mission_start_message, mission_start_result_from_ack,
         };
+        use crate::transport::send_message;
         use ::mavlink::dialects::common::MavCmd;
 
         assert!(
@@ -607,34 +667,30 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(telemetry::VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
 
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
             None,
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
         spawn_sender(
             Arc::clone(&shared),
             tx,
             Arc::clone(&stats),
             Arc::clone(&latest),
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while vehicle.load().is_none() && Instant::now() < deadline {
-            while rx.try_recv().is_ok() {}
-            thread::sleep(Duration::from_millis(50));
-        }
-        let sysid = vehicle
-            .load()
-            .expect("no vehicle heartbeat before mission-start test");
-        let target = u8::try_from(sysid).expect("sysid fits u8");
+        let target = wait_for_vehicle_key(&rx, Duration::from_secs(15))
+            .expect("no vehicle heartbeat before mission-start test")
+            .sysid;
         println!("PX4 sysid = {target}");
 
         let waypoints = [
@@ -686,7 +742,7 @@ mod tests {
         };
         assert_eq!(
             mission_result_from_ack(raw),
-            crate::mavlink::MissionResult::Accepted,
+            crate::mission::MissionResult::Accepted,
             "upload rejected raw={raw}"
         );
 
@@ -729,8 +785,8 @@ mod tests {
         assert!(
             matches!(
                 mapped,
-                Some(crate::mavlink::MissionResult::Accepted)
-                    | Some(crate::mavlink::MissionResult::Denied)
+                Some(crate::mission::MissionResult::Accepted)
+                    | Some(crate::mission::MissionResult::Denied)
             ),
             "unexpected MISSION_START result raw={start_raw}"
         );
@@ -768,18 +824,25 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(SharedConn::default());
-        let vehicle = Arc::new(VehicleId::default());
-        let latest = Arc::new(SharedLatest::default());
+        let latest = Arc::new(LatestStore::default());
         spawn_receiver(
             tx.clone(),
             Arc::clone(&stats),
             Arc::clone(&shared),
-            Arc::clone(&vehicle),
+            EndpointId::MAIN,
             "udpout:127.0.0.1:18570".to_string(),
-            Some(log),
+            Some(logging::spawn_writer(log)),
             Arc::clone(&latest),
+            Arc::new(Shutdown::new()),
         );
-        spawn_sender(shared, tx, Arc::clone(&stats), latest);
+        spawn_sender(
+            shared,
+            tx,
+            Arc::clone(&stats),
+            latest,
+            EndpointId::MAIN,
+            Arc::new(Shutdown::new()),
+        );
 
         // Drain for ~30 s so the UI-side channel never fills and drops events
         let deadline = Instant::now() + Duration::from_secs(30);
