@@ -1,43 +1,48 @@
-use crate::mavlink::{
-    ArmResult, DEFAULT_MISSION_ALT_M, MissionResult, ModeResult, PlanOptions, PlannedItem,
-    SafetyMode, SharedConn, WP_REMOVE_RADIUS_PX, Waypoint, ack_timed_out, arm_disarm_message,
-    arm_result_from_ack, mission_count_message, mission_item_for_request, mission_result_from_ack,
-    mission_start_message, mission_start_result_from_ack, mission_timed_out, mode_result_from_ack,
-    nearest_waypoint_screen, plan_items, send_message, set_mode_message,
+use crate::commands::{
+    ArmPhase, ArmResult, ModePhase, ModeResult, Request, SafetyMode, State as CommandState,
+};
+use crate::ids::{EndpointId, Scope, VehicleKey};
+use crate::mission::{
+    MissionPhase, MissionResult, PlanOptions, PlannedItem, StartPhase, WP_REMOVE_RADIUS_PX,
+    Waypoint, nearest_waypoint_screen, plan_items,
 };
 use crate::navigation::{
     bearing_to_target_or_none, ground_track_deg, horizontal_speed_mps, mission_progress,
     normalize_deg_360,
 };
+use crate::runtime::Shutdown;
 use crate::telemetry::{
-    Event, LinkState, SharedLatest, Stats, Telemetry, TelemetryEvent, TransportEvent,
-    TransportState, VehicleId, armed_from_base_mode, battery_remaining_pct, battery_voltage_v,
-    flight_mode_from_custom_mode, flight_mode_label, link_state, push_breadcrumb, push_sample,
-    stale_marker, valid_gps,
+    Event, LatestStore, LinkState, Stats, TelemetryEvent, TransportEvent, TransportState,
+    armed_from_base_mode, battery_remaining_pct, battery_voltage_v, flight_mode_from_custom_mode,
+    flight_mode_label, link_state, push_breadcrumb, push_sample, stale_marker, valid_gps,
 };
+use crate::transport::EndpointStatus;
+use crate::vehicle::{VehicleRegistry, VehicleState};
+
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints};
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use walkers::{HttpTiles, Map, MapMemory, lon_lat, sources::OpenStreetMap};
+
+mod center;
+mod layout;
+mod panels;
+mod theme;
+mod widgets;
+
+use theme::{
+    COLOR_BEARING, COLOR_ERR, COLOR_HEADING, COLOR_HOME, COLOR_MUTED, COLOR_OK, COLOR_PATH,
+    COLOR_TRACK, COLOR_TRAIL, COLOR_WARN,
+};
 
 // Screen offset of a point `length` away at a compass heading (0 = north, screen y points down)
 fn heading_offset(heading_deg: f32, length: f32) -> egui::Vec2 {
     let (sin, cos) = heading_deg.to_radians().sin_cos();
     egui::vec2(sin * length, -cos * length)
 }
-
-// Distinct colors for the three independent directions
-const COLOR_HEADING: egui::Color32 = egui::Color32::RED;
-const COLOR_TRACK: egui::Color32 = egui::Color32::from_rgb(0, 230, 118);
-const COLOR_BEARING: egui::Color32 = egui::Color32::from_rgb(213, 0, 249);
-// Map overlay colours (trail / planned path / home) shared with the legend
-const COLOR_TRAIL: egui::Color32 = egui::Color32::from_rgb(30, 144, 255);
-const COLOR_PATH: egui::Color32 = egui::Color32::from_rgb(255, 140, 0);
-const COLOR_HOME: egui::Color32 = egui::Color32::from_rgb(255, 235, 59);
 
 // Draws a short compass ray from `origin` at `bearing_deg` (0 = north).
 // Used for ground track and mission bearing (heading uses the aircraft marker).
@@ -355,63 +360,8 @@ fn draw_breadcrumb(
     ));
 }
 
-// Arm/disarm UI flow: idle → confirmation dialog → waiting for ACK → result
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ArmPhase {
-    Idle,
-    // true = arm, false = disarm; dialog is open
-    Confirm(bool),
-    // Command sent, waiting for COMMAND_ACK
-    Waiting {
-        arm: bool,
-        sent_at: Instant,
-    },
-    // Terminal display until the user starts something new
-    Result {
-        arm: bool,
-        result: ArmResult,
-        at: Instant,
-    },
-}
-
-// Mission upload flow: idle → MISSION_COUNT sent → answering MISSION_REQUEST* → ACK / timeout
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MissionPhase {
-    Idle,
-    // MISSION_COUNT sent; waiting for first MISSION_REQUEST*
-    CountSent { sent_at: Instant },
-    // Vehicle is pulling items; `sent` = number of MISSION_ITEM_INT answered so far
-    Transferring { sent_at: Instant, sent: u16 },
-    Result { result: MissionResult, at: Instant },
-    // Upload clicked with zero waypoints — surface why nothing was sent
-    NoPlan,
-}
-
-// MAV_CMD_MISSION_START flow (after a successful upload)
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum StartPhase {
-    Idle,
-    Waiting { sent_at: Instant },
-    Result { result: MissionResult, at: Instant },
-}
-
-// HOLD / RTL safety mode flow (MAV_CMD_DO_SET_MODE → COMMAND_ACK)
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ModePhase {
-    Idle,
-    Waiting {
-        mode: SafetyMode,
-        sent_at: Instant,
-    },
-    Result {
-        mode: SafetyMode,
-        result: ModeResult,
-        at: Instant,
-    },
-}
-
 // Independent direction readouts for the sidebar (None = unavailable/stale).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct DirectionReadout {
     heading: Option<f64>,
     track: Option<f64>,
@@ -508,14 +458,120 @@ fn in_auto_mission(custom_mode: Option<u32>) -> bool {
 }
 
 // Battery colour by remaining percent: green >50, yellow 20–50, red <20.
-// None (unknown / not sent) → gray. Pure — unit-tested thresholds.
+// None (unknown / not sent) → muted. Thresholds are the existing operator
+// policy; colours are the theme's semantic tokens. Pure — unit-tested.
 fn battery_color(pct: Option<i8>) -> egui::Color32 {
     match pct {
-        Some(p) if p > 50 => egui::Color32::from_rgb(0, 230, 118),
-        Some(p) if p >= 20 => egui::Color32::YELLOW,
-        Some(_) => egui::Color32::RED,
-        None => egui::Color32::GRAY,
+        Some(p) if p > 50 => theme::SUCCESS,
+        Some(p) if p >= 20 => theme::WARNING,
+        Some(_) => theme::DANGER,
+        None => theme::TEXT_2,
     }
+}
+
+// Friendly name for well-known MAVLink command ids (event-log readability).
+fn command_name(command: u16) -> String {
+    match command {
+        400 => "Arm/disarm".to_string(),
+        176 => "Set mode".to_string(),
+        300 => "Mission start".to_string(),
+        n => format!("Command {n}"),
+    }
+}
+
+// Operator-facing source label of an event's scope.
+fn scope_source(scope: &Scope) -> String {
+    match scope {
+        Scope::Vehicle(key) => format!("SYS {}", key.sysid),
+        Scope::Endpoint(id) => format!("EP {}", id.0),
+    }
+}
+
+// COMMAND_ACK → event-log line: MAV_RESULT 0/1-3/else → info/warning/error.
+fn command_ack_entry(command: u16, result: u8) -> (Severity, String) {
+    let name = command_name(command);
+    match result {
+        0 => (Severity::Info, format!("{name}: accepted")),
+        1..=3 => (
+            Severity::Warning,
+            format!("{name}: rejected (result {result})"),
+        ),
+        _ => (Severity::Error, format!("{name}: failed (result {result})")),
+    }
+}
+
+// MISSION_ACK → event-log line; the raw result code carries the reason.
+fn mission_ack_entry(result: u8) -> (Severity, String) {
+    match result {
+        0 => (Severity::Info, "Mission: accepted".to_string()),
+        n => (Severity::Error, format!("Mission: failed (result {n})")),
+    }
+}
+
+// Mission section status from the plan + command state machines (spec §4.2).
+// `auto_running` is the vehicle actually being in AUTO MISSION.
+fn mission_status_of(
+    plan_mode: bool,
+    wp_count: usize,
+    cmd: &CommandState,
+    auto_running: bool,
+) -> MissionStatus {
+    if plan_mode {
+        return MissionStatus::Editing;
+    }
+    if wp_count == 0 {
+        return MissionStatus::NoPlan;
+    }
+    if matches!(
+        cmd.upload,
+        MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
+    ) {
+        return MissionStatus::Uploading;
+    }
+    if matches!(cmd.start, StartPhase::Waiting { .. }) {
+        return MissionStatus::Starting;
+    }
+    if auto_running {
+        return MissionStatus::Running;
+    }
+    if matches!(
+        cmd.upload,
+        MissionPhase::Result {
+            result: MissionResult::Accepted,
+            ..
+        }
+    ) {
+        return MissionStatus::Ready;
+    }
+    MissionStatus::Idle
+}
+
+// Global health for the top-bar indicator (spec §3): endpoint/link failures
+// outrank battery warnings; "no vehicle" is its own explicit state.
+fn global_health_of(
+    has_vehicle: bool,
+    endpoints: &HashMap<EndpointId, EndpointStatus>,
+    selected_link: LinkState,
+    battery_pct: Option<i8>,
+) -> Health {
+    if !has_vehicle {
+        return Health::NoVehicle;
+    }
+    let endpoint_fault = endpoints.values().any(|status| {
+        matches!(status.state, TransportState::Failed)
+            || status.error.is_some()
+            || status.tx_error.is_some()
+    });
+    if endpoint_fault || matches!(selected_link, LinkState::Lost | LinkState::ConnectionError) {
+        return Health::Error;
+    }
+    if matches!(selected_link, LinkState::Reconnecting) {
+        return Health::Warning;
+    }
+    if battery_pct.is_some_and(|pct| pct < 20) {
+        return Health::Warning;
+    }
+    Health::Ok
 }
 
 // Ground speed (m/s) above which the vehicle counts as flying for the
@@ -611,12 +667,15 @@ fn mode_tooltip(custom_mode: Option<u32>) -> Option<String> {
     custom_mode.map(|cm| format!("HEARTBEAT.custom_mode = {cm} (0x{cm:08X})"))
 }
 
-// Side-panel width bounds: default 260, never wider than 320.
-const SIDEBAR_DEFAULT_W: f32 = 260.0;
-const SIDEBAR_MAX_W: f32 = 320.0;
-
 // Draws the planned mission path and numbered waypoint markers.
-fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoints: &[Waypoint]) {
+// Colour by execution state (spec §5): completed green, current amber,
+// future blue. `current` is MISSION_CURRENT.seq while AUTO MISSION runs.
+fn draw_mission(
+    painter: &egui::Painter,
+    projector: &walkers::Projector,
+    waypoints: &[Waypoint],
+    current: Option<u16>,
+) {
     if waypoints.is_empty() {
         return;
     }
@@ -634,7 +693,12 @@ fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoin
         ));
     }
     for (i, p) in projected.iter().enumerate() {
-        painter.add(egui::Shape::circle_filled(*p, 9.0, COLOR_PATH));
+        let color = match current {
+            Some(cur) if (i as u16) < cur => theme::SUCCESS, // completed
+            Some(cur) if i as u16 == cur => theme::WARNING,  // current
+            _ => COLOR_PATH,                                 // future / planning
+        };
+        painter.add(egui::Shape::circle_filled(*p, 9.0, color));
         painter.text(
             *p,
             egui::Align2::CENTER_CENTER,
@@ -645,152 +709,358 @@ fn draw_mission(painter: &egui::Painter, projector: &walkers::Projector, waypoin
     }
 }
 
+// Severity of an entry in the bottom-drawer event log (spec §7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+// One line of the event log, derived from application events — never a
+// second transport. Capped by `GcsApp::log_event`.
+pub(crate) struct EventLogEntry {
+    pub at: Instant,
+    pub severity: Severity,
+    pub source: String,
+    pub text: String,
+}
+
+// Bottom-drawer tab (spec §7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawerTab {
+    Telemetry,
+    Events,
+}
+
+// Map tile layer (spec §5 — both sources are keyless walkers backends).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapLayer {
+    Street,
+    Topo,
+}
+
+impl MapLayer {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Street => "Street",
+            Self::Topo => "Topo",
+        }
+    }
+}
+
+// Mission section status derived from the plan and the command state
+// machines (spec §4.2) — pure so it is unit-testable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MissionStatus {
+    NoPlan,
+    Editing,
+    Uploading,
+    Ready,
+    Starting,
+    Running,
+    Idle,
+}
+
+impl MissionStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoPlan => "NO PLAN",
+            Self::Editing => "EDITING",
+            Self::Uploading => "UPLOADING",
+            Self::Ready => "READY",
+            Self::Starting => "STARTING",
+            Self::Running => "RUNNING",
+            Self::Idle => "IDLE",
+        }
+    }
+
+    pub(crate) fn color(self) -> egui::Color32 {
+        match self {
+            Self::NoPlan | Self::Idle => COLOR_MUTED,
+            Self::Editing => theme::PRIMARY,
+            Self::Uploading | Self::Starting => COLOR_WARN,
+            Self::Ready | Self::Running => COLOR_OK,
+        }
+    }
+}
+
+// Top-bar health: endpoint/link failures outrank battery warnings, and
+// "no vehicle" is its own explicit state (spec §3, §9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Health {
+    NoVehicle,
+    Ok,
+    Warning,
+    Error,
+}
+
+impl Health {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoVehicle => "NO VEHICLE",
+            Self::Ok => "NOMINAL",
+            Self::Warning => "CAUTION",
+            Self::Error => "FAULT",
+        }
+    }
+
+    pub(crate) fn color(self) -> egui::Color32 {
+        match self {
+            Self::NoVehicle => COLOR_MUTED,
+            Self::Ok => COLOR_OK,
+            Self::Warning => COLOR_WARN,
+            Self::Error => COLOR_ERR,
+        }
+    }
+}
+
 pub struct GcsApp {
     rx: mpsc::Receiver<Event>,
     stats: Arc<Stats>,
-    telemetry: Telemetry,
-    // Arrival time of the last heartbeat, as stamped by the receiver thread
-    last_heartbeat: Option<Instant>,
-    // Raw HEARTBEAT.base_mode from the last heartbeat (None = never seen / legacy log)
-    last_base_mode: Option<u8>,
-    // Raw HEARTBEAT.custom_mode from the last heartbeat (PX4 flight mode)
-    last_custom_mode: Option<u32>,
-    transport: TransportState,
-    // Latest transport error message, kept for display until the link recovers
-    transport_error: Option<String>,
-    // Latest transmit error, if any
-    tx_error: Option<String>,
     tiles: HttpTiles,
     map_memory: MapMemory,
     started: Instant,
-    altitude: VecDeque<[f64; 2]>,
-    // Map trail of recent fixes [lat, lon], sampled by distance
-    breadcrumb: VecDeque<[f64; 2]>,
-    // Latched home position [lat, lon] from the first valid GPS fix
-    // (PX4 SITL home ≈ first fix; HOME_POSITION is not yet parsed).
-    home: Option<[f64; 2]>,
     rate_checked: Instant,
     rate_last_total: u64,
     msg_per_sec: f64,
     // True when events come from --replay instead of a live MAVLink link
     replay: bool,
-    // Live link shared with the receiver for sending commands from the UI
-    shared: Arc<SharedConn>,
-    // Vehicle system id learned from heartbeats (command target)
-    vehicle: Arc<VehicleId>,
-    arm_phase: ArmPhase,
-    // Operator mission plan (empty until Plan mode is used)
-    waypoints: Vec<Waypoint>,
-    // True while left-click on the map appends a waypoint
-    plan_mode: bool,
-    // Default altitude for new plan-mode clicks (metres AGL)
-    plan_alt_m: f32,
-    // Expand the uploaded mission with takeoff first / RTL last
-    include_takeoff: bool,
-    include_rtl: bool,
-    mission_phase: MissionPhase,
-    // Last MISSION_CURRENT.seq seen from the vehicle
-    mission_current: Option<u16>,
-    // In-flight MAV_CMD_MISSION_START
-    start_phase: StartPhase,
-    // In-flight HOLD / RTL safety mode change
-    mode_phase: ModePhase,
-    // High-frequency Attitude/Position (latest-value slots, not the queue)
-    latest: Arc<SharedLatest>,
-    // Instant of the last latest-value sample applied (avoid re-apply each frame)
-    applied_att: Option<Instant>,
-    applied_pos: Option<Instant>,
+    // Hand-off to the command service: the UI never builds or sends MAVLink
+    requests: mpsc::Sender<Request>,
+    // Command state written by the service, read by the UI every frame
+    commands: Arc<Mutex<CommandState>>,
+    // Coalesced high-frequency samples (Attitude/Position), keyed per vehicle
+    latest: Arc<LatestStore>,
+    // One entry per (endpoint, sysid). Events are applied only to the entry
+    // their scope names, so one vehicle can never see another's telemetry.
+    vehicles: VehicleRegistry,
+    // Link state and last errors per endpoint: the link is shared by every
+    // vehicle bound to that endpoint.
+    endpoints: HashMap<EndpointId, EndpointStatus>,
+    // Fires the app's shutdown hooks (log flush, transport stop) on exit.
+    shutdown: Arc<Shutdown>,
+    // Bottom drawer: collapsed by default (spec §7).
+    drawer_open: bool,
+    drawer_tab: DrawerTab,
+    // Map presentation toggles — operator-controlled only, never automatic.
+    map_layer: MapLayer,
+    show_trail: bool,
+    show_path: bool,
+    // Bounded event log for the drawer (spec §7B).
+    event_log: VecDeque<EventLogEntry>,
+    // Transient plan-mode feedback ("WP added") shown over the map.
+    plan_flash: Option<(String, Instant)>,
 }
 
+// Event log ring capacity: bounded so rendering stays O(1) per frame.
+const EVENT_LOG_MAX: usize = 200;
+
 impl GcsApp {
+    #[allow(clippy::too_many_arguments)] // assembled once in main, not a call-site hot path
     pub fn new(
         rx: mpsc::Receiver<Event>,
         stats: Arc<Stats>,
         ctx: egui::Context,
         replay: bool,
-        shared: Arc<SharedConn>,
-        vehicle: Arc<VehicleId>,
-        latest: Arc<SharedLatest>,
+        requests: mpsc::Sender<Request>,
+        commands: Arc<Mutex<CommandState>>,
+        latest: Arc<LatestStore>,
+        shutdown: Arc<Shutdown>,
     ) -> Self {
+        // One place the Mission-Control look is applied (spec §8).
+        theme::apply(&ctx);
         Self {
             rx,
             stats,
-            telemetry: Telemetry::default(),
-            last_heartbeat: None,
-            last_base_mode: None,
-            last_custom_mode: None,
-            transport: TransportState::Connecting,
-            transport_error: None,
-            tx_error: None,
             tiles: HttpTiles::new(OpenStreetMap, ctx),
             map_memory: MapMemory::default(),
             started: Instant::now(),
-            altitude: VecDeque::new(),
-            breadcrumb: VecDeque::new(),
-            home: None,
             rate_checked: Instant::now(),
             rate_last_total: 0,
             msg_per_sec: 0.0,
             replay,
-            shared,
-            vehicle,
-            arm_phase: ArmPhase::Idle,
-            waypoints: Vec::new(),
-            plan_mode: false,
-            plan_alt_m: DEFAULT_MISSION_ALT_M,
-            include_takeoff: false,
-            include_rtl: false,
-            mission_phase: MissionPhase::Idle,
-            mission_current: None,
-            start_phase: StartPhase::Idle,
-            mode_phase: ModePhase::Idle,
+            requests,
+            commands,
             latest,
-            applied_att: None,
-            applied_pos: None,
+            vehicles: VehicleRegistry::default(),
+            endpoints: HashMap::new(),
+            shutdown,
+            drawer_open: false,
+            drawer_tab: DrawerTab::Telemetry,
+            map_layer: MapLayer::Street,
+            show_trail: true,
+            show_path: true,
+            event_log: VecDeque::new(),
+            plan_flash: None,
         }
     }
 
+    // Endpoint whose link status drives the sidebar indicator: the selected
+    // vehicle's endpoint (the primary one before any vehicle appears).
+    fn selected_endpoint(&self) -> EndpointId {
+        self.vehicles
+            .selected()
+            .map(|key| key.endpoint)
+            .unwrap_or(EndpointId::MAIN)
+    }
+
+    // Vehicle an event belongs to. Link-scoped events, sysid 0 ("not
+    // identified yet") and 255 (a GCS) are not vehicles we track.
+    fn vehicle_key(scope: Scope) -> Option<VehicleKey> {
+        scope.key().filter(|key| key.is_commandable())
+    }
+
     // Pull everything that arrived since the last frame: discrete queue events,
-    // then newest Attitude/Position from SharedLatest (only if newer than applied).
+    // then newest Attitude/Position from LatestStore (only if newer than applied).
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             self.apply_event(event);
         }
-        if let Some(ev) = self.latest.attitude()
-            && self.applied_att.is_none_or(|t| ev.received_at > t)
-        {
-            self.applied_att = Some(ev.received_at);
-            self.apply_event(ev);
+        // Coalesced Attitude/Position never travel on the queue, so each
+        // vehicle's newest sample is pulled here and applied exactly once
+        // (per-vehicle stamps keep an old sample from being re-applied).
+        let keys: Vec<VehicleKey> = self.vehicles.keys().collect();
+        for key in keys {
+            let attitude = self.latest.attitude(key);
+            let position = self.latest.position(key);
+            if let Some(ev) = attitude
+                && self.stamp_if_newer(key, ev.received_at, true)
+            {
+                self.apply_event(ev);
+            }
+            if let Some(ev) = position
+                && self.stamp_if_newer(key, ev.received_at, false)
+            {
+                self.apply_event(ev);
+            }
         }
-        if let Some(ev) = self.latest.position()
-            && self.applied_pos.is_none_or(|t| ev.received_at > t)
-        {
-            self.applied_pos = Some(ev.received_at);
-            self.apply_event(ev);
+    }
+
+    // Records that the coalesced sample at `at` was applied for `key` when it
+    // is newer than the last applied one; false means "already applied".
+    fn stamp_if_newer(&mut self, key: VehicleKey, at: Instant, attitude: bool) -> bool {
+        let Some(veh) = self.vehicles.get_mut(key) else {
+            return false;
+        };
+        let applied = if attitude {
+            &mut veh.applied_att
+        } else {
+            &mut veh.applied_pos
+        };
+        if applied.is_none_or(|prev| at > prev) {
+            *applied = Some(at);
+            true
+        } else {
+            false
         }
     }
 
     fn apply_event(&mut self, event: Event) {
-        match event.kind {
-            // Use the receiver's arrival timestamp, not the drain time,
-            // so a backed-up queue cannot fake a LINK LOST
+        let Event {
+            scope,
+            received_at,
+            kind,
+        } = event;
+        match kind {
+            // Link-level events belong to the endpoint: every vehicle on that
+            // endpoint shares one link, so none of them may touch a vehicle.
+            TelemetryEvent::Transport(transport) => {
+                let Scope::Endpoint(id) = scope else {
+                    return;
+                };
+                // Log only genuine transitions: a flapping link must not flood
+                // the event log with repeats of the same state.
+                let (changed, state, err) = {
+                    let status = self.endpoints.entry(id).or_default();
+                    let prev = status.state.clone();
+                    match transport {
+                        TransportEvent::Connecting => {
+                            status.state = TransportState::Connecting;
+                        }
+                        TransportEvent::Up => {
+                            status.state = TransportState::Up;
+                            status.error = None;
+                        }
+                        TransportEvent::Reconnecting => {
+                            status.state = TransportState::Reconnecting;
+                        }
+                        TransportEvent::Failed(msg) => {
+                            status.state = TransportState::Failed;
+                            status.error = Some(msg);
+                        }
+                    }
+                    (
+                        status.state != prev,
+                        status.state.clone(),
+                        status.error.clone(),
+                    )
+                };
+                if changed {
+                    let (severity, text) = match state {
+                        TransportState::Connecting => (Severity::Info, "Link connecting".into()),
+                        TransportState::Up => (Severity::Info, "Link up".into()),
+                        TransportState::Reconnecting => {
+                            (Severity::Warning, "Link reconnecting".into())
+                        }
+                        TransportState::Failed => {
+                            (Severity::Error, err.unwrap_or_else(|| "Link failed".into()))
+                        }
+                    };
+                    self.log_event(severity, format!("EP {}", id.0), text);
+                }
+            }
+            TelemetryEvent::TxError(error) => {
+                let Scope::Endpoint(id) = scope else {
+                    return;
+                };
+                let (changed, severity, text) = {
+                    let status = self.endpoints.entry(id).or_default();
+                    let changed = status.tx_error != error;
+                    let severity = if error.is_some() {
+                        Severity::Error
+                    } else {
+                        Severity::Info
+                    };
+                    let text = match &error {
+                        Some(msg) => format!("TX error: {msg}"),
+                        None => "TX recovered".to_string(),
+                    };
+                    status.tx_error = error;
+                    (changed, severity, text)
+                };
+                if changed {
+                    self.log_event(severity, format!("EP {}", id.0), text);
+                }
+            }
+            // Everything else names a vehicle; unknown sysids open an entry.
             TelemetryEvent::Heartbeat {
                 base_mode,
                 custom_mode,
             } => {
-                self.last_heartbeat = Some(event.received_at);
-                self.last_base_mode = base_mode;
-                self.last_custom_mode = custom_mode;
+                // Use the receiver's arrival timestamp, not the drain time,
+                // so a backed-up queue cannot fake a LINK LOST
+                let Some(key) = Self::vehicle_key(scope) else {
+                    return;
+                };
+                let veh = self.vehicles.entry(key);
+                veh.last_heartbeat = Some(received_at);
+                veh.last_base_mode = base_mode;
+                veh.last_custom_mode = custom_mode;
             }
             TelemetryEvent::Attitude {
                 roll_deg,
                 pitch_deg,
                 yaw_deg,
             } => {
-                self.telemetry.roll_deg = roll_deg;
-                self.telemetry.pitch_deg = pitch_deg;
-                self.telemetry.yaw_deg = yaw_deg;
-                self.telemetry.last_attitude = Some(event.received_at);
+                let Some(key) = Self::vehicle_key(scope) else {
+                    return;
+                };
+                let veh = self.vehicles.entry(key);
+                veh.telemetry.roll_deg = roll_deg;
+                veh.telemetry.pitch_deg = pitch_deg;
+                veh.telemetry.yaw_deg = yaw_deg;
+                veh.telemetry.last_attitude = Some(received_at);
             }
             TelemetryEvent::Position {
                 lat,
@@ -801,100 +1071,94 @@ impl GcsApp {
                 vy_mps,
                 vz_mps,
             } => {
-                if valid_gps(lat, lon) {
-                    self.telemetry.lat = lat;
-                    self.telemetry.lon = lon;
-                    self.telemetry.alt_m = alt_m;
-                    self.telemetry.relative_alt_m = relative_alt_m;
-                    self.telemetry.vx_mps = vx_mps;
-                    self.telemetry.vy_mps = vy_mps;
-                    self.telemetry.vz_mps = vz_mps;
-                    self.telemetry.last_position = Some(event.received_at);
-                    // Follow the vehicle exactly once, on the first valid fix, so the
-                    // user can pan freely afterwards until they press Recenter.
-                    if !self.telemetry.has_fix {
-                        self.telemetry.has_fix = true;
-                        self.map_memory.follow_my_position();
-                        // First valid fix is the home reference until we parse
-                        // HOME_POSITION (observed: not yet wired on SITL).
-                        self.home = Some([lat, lon]);
-                    }
-                    let time = self.started.elapsed().as_secs_f64();
-                    // Plot series is relative altitude (AGL); skip samples
-                    // where the autopilot did not report it.
-                    if let Some(rel) = relative_alt_m {
-                        push_sample(&mut self.altitude, time, rel);
-                    }
-                    push_breadcrumb(&mut self.breadcrumb, lat, lon);
+                if !valid_gps(lat, lon) {
+                    return;
                 }
+                let Some(key) = Self::vehicle_key(scope) else {
+                    return;
+                };
+                let veh = self.vehicles.entry(key);
+                veh.telemetry.lat = lat;
+                veh.telemetry.lon = lon;
+                veh.telemetry.alt_m = alt_m;
+                veh.telemetry.relative_alt_m = relative_alt_m;
+                veh.telemetry.vx_mps = vx_mps;
+                veh.telemetry.vy_mps = vy_mps;
+                veh.telemetry.vz_mps = vz_mps;
+                veh.telemetry.last_position = Some(received_at);
+                // Follow the vehicle exactly once, on the first valid fix, so the
+                // user can pan freely afterwards until they press Recenter.
+                if !veh.telemetry.has_fix {
+                    veh.telemetry.has_fix = true;
+                    self.map_memory.follow_my_position();
+                    // First valid fix is the home reference until we parse
+                    // HOME_POSITION (observed: not yet wired on SITL).
+                    veh.home = Some([lat, lon]);
+                }
+                let time = self.started.elapsed().as_secs_f64();
+                // Plot series is relative altitude (AGL); skip samples
+                // where the autopilot did not report it.
+                if let Some(rel) = relative_alt_m {
+                    push_sample(&mut veh.altitude, time, rel);
+                }
+                // Ground-speed history for the drawer chart (bounded by
+                // the same time window as the altitude series).
+                if let (Some(vn), Some(ve)) = (vx_mps, vy_mps) {
+                    push_sample(
+                        &mut veh.speed_hist,
+                        time,
+                        f64::from(horizontal_speed_mps(vn, ve)),
+                    );
+                }
+                push_breadcrumb(&mut veh.breadcrumb, lat, lon);
             }
             TelemetryEvent::Battery {
                 voltage_mv,
                 remaining_pct,
                 current_ca,
             } => {
-                self.telemetry.battery_voltage_mv = Some(voltage_mv);
-                self.telemetry.battery_remaining_pct = Some(remaining_pct);
-                self.telemetry.battery_current_ca = Some(current_ca);
-                self.telemetry.last_battery = Some(event.received_at);
+                let Some(key) = Self::vehicle_key(scope) else {
+                    return;
+                };
+                let veh = self.vehicles.entry(key);
+                veh.telemetry.battery_voltage_mv = Some(voltage_mv);
+                veh.telemetry.battery_remaining_pct = Some(remaining_pct);
+                veh.telemetry.battery_current_ca = Some(current_ca);
+                veh.telemetry.last_battery = Some(received_at);
+                // Battery-voltage history for the drawer chart (volts).
+                let time = self.started.elapsed().as_secs_f64();
+                push_sample(&mut veh.battery_hist, time, f64::from(voltage_mv) / 1000.0);
             }
-            TelemetryEvent::Transport(transport) => match transport {
-                TransportEvent::Connecting => self.transport = TransportState::Connecting,
-                TransportEvent::Up => {
-                    self.transport = TransportState::Up;
-                    self.transport_error = None;
-                }
-                TransportEvent::Reconnecting => self.transport = TransportState::Reconnecting,
-                TransportEvent::Failed(msg) => {
-                    self.transport = TransportState::Failed;
-                    self.transport_error = Some(msg);
-                }
-            },
-            TelemetryEvent::TxError(error) => self.tx_error = error,
+            // Acknowledgements and pull requests are answered by the command
+            // service, which owns the in-flight flows and their timeouts.
             TelemetryEvent::CommandAck { command, result } => {
-                if let Some(arm_result) = arm_result_from_ack(command, result)
-                    && let ArmPhase::Waiting { arm, .. } = self.arm_phase
-                {
-                    self.arm_phase = ArmPhase::Result {
-                        arm,
-                        result: arm_result,
-                        at: Instant::now(),
-                    };
-                }
-                if matches!(self.start_phase, StartPhase::Waiting { .. })
-                    && let Some(start_result) = mission_start_result_from_ack(command, result)
-                {
-                    self.start_phase = StartPhase::Result {
-                        result: start_result,
-                        at: Instant::now(),
-                    };
-                }
-                if let Some(mode_result) = mode_result_from_ack(command, result)
-                    && let ModePhase::Waiting { mode, .. } = self.mode_phase
-                {
-                    self.mode_phase = ModePhase::Result {
-                        mode,
-                        result: mode_result,
-                        at: Instant::now(),
-                    };
+                let (severity, text) = command_ack_entry(command, result);
+                self.log_event(severity, scope_source(&scope), text);
+                if let Some(key) = Self::vehicle_key(scope) {
+                    self.request(Request::CommandAck {
+                        key,
+                        command,
+                        result,
+                    });
                 }
             }
             TelemetryEvent::MissionAck { result } => {
-                if matches!(
-                    self.mission_phase,
-                    MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
-                ) {
-                    self.mission_phase = MissionPhase::Result {
-                        result: mission_result_from_ack(result),
-                        at: Instant::now(),
-                    };
+                let (severity, text) = mission_ack_entry(result);
+                self.log_event(severity, scope_source(&scope), text);
+                if let Some(key) = Self::vehicle_key(scope) {
+                    self.request(Request::MissionAck { key, result });
                 }
             }
             TelemetryEvent::MissionRequest { seq } => {
-                self.on_mission_request(seq);
+                if let Some(key) = Self::vehicle_key(scope) {
+                    self.request(Request::PullMissionItem { key, seq });
+                }
             }
             TelemetryEvent::MissionCurrent { seq } => {
-                self.mission_current = Some(seq);
+                let Some(key) = Self::vehicle_key(scope) else {
+                    return;
+                };
+                self.vehicles.entry(key).mission_current = Some(seq);
             }
         }
     }
@@ -903,8 +1167,9 @@ impl GcsApp {
     // the uploaded plan_items list (takeoff/RTL options included). Rtl has no
     // coordinates → None (bearing/distance unavailable).
     fn active_mission_wp(&self) -> Option<Waypoint> {
-        let seq = self.mission_current?;
-        let items = plan_items(&self.waypoints, self.plan_options());
+        let veh = self.vehicles.current()?;
+        let seq = veh.mission_current?;
+        let items = plan_items(&veh.waypoints, Self::plan_options_of(veh));
         match items.get(seq as usize) {
             Some(PlannedItem::Waypoint(wp) | PlannedItem::Takeoff(wp)) => Some(*wp),
             Some(PlannedItem::Rtl) | None => None,
@@ -913,7 +1178,10 @@ impl GcsApp {
 
     // Independent directions for the sidebar (pure helpers from navigation).
     fn direction_readout(&self) -> DirectionReadout {
-        let t = &self.telemetry;
+        let Some(veh) = self.vehicles.current() else {
+            return DirectionReadout::default();
+        };
+        let t = &veh.telemetry;
         let now = Instant::now();
         let att_fresh = stale_marker(t.last_attitude, now).is_empty() && t.last_attitude.is_some();
         let pos_fresh = stale_marker(t.last_position, now).is_empty() && t.last_position.is_some();
@@ -958,7 +1226,7 @@ impl GcsApp {
             _ => (None, None),
         };
 
-        let progress = self
+        let progress = veh
             .mission_current
             .and_then(|seq| mission_progress(seq, self.mission_item_count()));
 
@@ -970,573 +1238,123 @@ impl GcsApp {
             ground_speed,
             vert_speed,
             progress,
-            wp_seq: self.mission_current,
-            wp_count: if self.waypoints.is_empty() {
-                0
-            } else {
-                self.waypoints.len()
-            },
+            wp_seq: veh.mission_current,
+            wp_count: veh.waypoints.len(),
         }
     }
 
-    // Vehicle pulled item `seq` during upload: answer with MISSION_ITEM_INT.
-    fn on_mission_request(&mut self, seq: u16) {
-        if !matches!(
-            self.mission_phase,
-            MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
-        ) {
-            return;
-        }
-        let Some(sysid) = self.vehicle.load() else {
-            self.mission_phase = MissionPhase::Result {
-                result: MissionResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let items = plan_items(&self.waypoints, self.plan_options());
-        let Some(msg) = mission_item_for_request(seq, &items, target) else {
-            // Out-of-range request: stop rather than loop forever
-            self.mission_phase = MissionPhase::Result {
-                result: MissionResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        match send_message(&self.shared, &msg) {
-            Ok(()) => {
-                self.mission_phase = MissionPhase::Transferring {
-                    sent_at: Instant::now(),
-                    sent: seq.saturating_add(1),
-                };
-            }
-            Err(e) => {
-                self.tx_error = Some(format!("mission item send: {e}"));
-                self.mission_phase = MissionPhase::Result {
-                    result: MissionResult::Failed,
-                    at: Instant::now(),
-                };
-            }
-        }
+    // Shared command state: written by the service, read every frame.
+    fn cmd(&self) -> CommandState {
+        *self.commands.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // Start a mission upload: MISSION_COUNT first, then answer MISSION_REQUEST*.
-    fn start_mission_upload(&mut self) {
-        if self.waypoints.is_empty() {
-            // Empty plan: do not send MISSION_COUNT 0 (that would clear the
-            // vehicle mission). Tell the operator why nothing happened.
-            self.mission_phase = MissionPhase::NoPlan;
-            return;
-        }
-        let Some(sysid) = self.vehicle.load() else {
-            self.mission_phase = MissionPhase::Result {
-                result: MissionResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let items = plan_items(&self.waypoints, self.plan_options());
-        let count = u16::try_from(items.len()).unwrap_or(u16::MAX);
-        let msg = mission_count_message(count, target);
-        match send_message(&self.shared, &msg) {
-            Ok(()) => {
-                self.mission_phase = MissionPhase::CountSent {
-                    sent_at: Instant::now(),
-                };
-                self.start_phase = StartPhase::Idle;
-            }
-            Err(e) => {
-                self.tx_error = Some(format!("mission count send: {e}"));
-                self.mission_phase = MissionPhase::Result {
-                    result: MissionResult::Failed,
-                    at: Instant::now(),
-                };
-            }
-        }
+    // Local write to the shared command state (dialog opens, early failures).
+    fn set_cmd(&self, f: impl FnOnce(&mut CommandState)) {
+        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
     }
 
-    fn plan_options(&self) -> PlanOptions {
+    // Hands a command to the service; the UI never touches the link itself.
+    fn request(&self, req: Request) {
+        let _ = self.requests.send(req);
+    }
+
+    // Takeoff/RTL options of the selected vehicle's plan.
+    fn plan_options_of(veh: &VehicleState) -> PlanOptions {
         PlanOptions {
-            takeoff: self.include_takeoff,
-            rtl: self.include_rtl,
+            takeoff: veh.include_takeoff,
+            rtl: veh.include_rtl,
         }
+    }
+
+    // Wire items that will be uploaded for the selected vehicle's plan.
+    fn selected_plan_items(&self) -> Vec<PlannedItem> {
+        self.vehicles
+            .current()
+            .map(|veh| plan_items(&veh.waypoints, Self::plan_options_of(veh)))
+            .unwrap_or_default()
     }
 
     // Number of wire items that will be uploaded for the current plan.
     fn mission_item_count(&self) -> usize {
-        plan_items(&self.waypoints, self.plan_options()).len()
+        self.selected_plan_items().len()
     }
 
-    // Send MAV_CMD_MISSION_START (from seq 0) after a successful upload.
-    fn start_mission(&mut self) {
-        let Some(sysid) = self.vehicle.load() else {
-            self.start_phase = StartPhase::Result {
-                result: MissionResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let msg = mission_start_message(target, 0);
-        match send_message(&self.shared, &msg) {
-            Ok(()) => {
-                self.start_phase = StartPhase::Waiting {
-                    sent_at: Instant::now(),
-                };
-            }
-            Err(e) => {
-                self.tx_error = Some(format!("mission start send: {e}"));
-                self.start_phase = StartPhase::Result {
-                    result: MissionResult::Failed,
-                    at: Instant::now(),
-                };
-            }
-        }
-    }
-
-    // Promote an in-flight upload / start to TimedOut when the vehicle goes quiet.
-    fn check_mission_timeout(&mut self) {
-        let sent_at = match self.mission_phase {
-            MissionPhase::CountSent { sent_at } | MissionPhase::Transferring { sent_at, .. } => {
-                sent_at
-            }
-            MissionPhase::Idle | MissionPhase::Result { .. } | MissionPhase::NoPlan => {
-                if let StartPhase::Waiting { sent_at } = self.start_phase {
-                    sent_at
-                } else {
-                    return;
-                }
-            }
-        };
-        if mission_timed_out(sent_at, Instant::now()) {
-            if matches!(self.start_phase, StartPhase::Waiting { .. }) {
-                self.start_phase = StartPhase::Result {
-                    result: MissionResult::TimedOut,
-                    at: Instant::now(),
-                };
-            } else {
-                self.mission_phase = MissionPhase::Result {
-                    result: MissionResult::TimedOut,
-                    at: Instant::now(),
-                };
-            }
-        }
+    // System id of the vehicle commands may target right now (None = no
+    // selected vehicle).
+    fn command_target(&self) -> Option<u8> {
+        self.vehicles.selected().map(|key| key.sysid)
     }
 
     // Send ARM/DISARM once the confirmation dialog accepts
     fn send_arm_command(&mut self, arm: bool) {
-        let Some(sysid) = self.vehicle.load() else {
-            self.arm_phase = ArmPhase::Result {
-                arm,
-                result: ArmResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let msg = arm_disarm_message(arm, target);
-        match send_message(&self.shared, &msg) {
-            Ok(()) => {
-                self.arm_phase = ArmPhase::Waiting {
-                    arm,
-                    sent_at: Instant::now(),
-                };
-            }
-            Err(e) => {
-                self.tx_error = Some(format!("command send: {e}"));
-                self.arm_phase = ArmPhase::Result {
+        let Some(key) = self.vehicles.selected() else {
+            self.set_cmd(|s| {
+                s.arm = ArmPhase::Result {
                     arm,
                     result: ArmResult::Failed,
                     at: Instant::now(),
-                };
-            }
-        }
-    }
-
-    // Promote Waiting → TimedOut when no ACK arrived in time
-    fn check_arm_timeout(&mut self) {
-        if let ArmPhase::Waiting { arm, sent_at } = self.arm_phase
-            && ack_timed_out(sent_at, Instant::now())
-        {
-            self.arm_phase = ArmPhase::Result {
-                arm,
-                result: ArmResult::TimedOut,
-                at: Instant::now(),
-            };
-        }
+                }
+            });
+            return;
+        };
+        self.request(Request::Arm { key, arm });
     }
 
     // Send MAV_CMD_DO_SET_MODE (HOLD / RTL) once the safety button is pressed.
     fn send_mode_command(&mut self, mode: SafetyMode) {
-        let Some(sysid) = self.vehicle.load() else {
-            self.mode_phase = ModePhase::Result {
-                mode,
-                result: ModeResult::Failed,
-                at: Instant::now(),
-            };
-            return;
-        };
-        let target = u8::try_from(sysid).unwrap_or(u8::MAX);
-        let msg = set_mode_message(mode, target);
-        match send_message(&self.shared, &msg) {
-            Ok(()) => {
-                self.mode_phase = ModePhase::Waiting {
-                    mode,
-                    sent_at: Instant::now(),
-                };
-            }
-            Err(e) => {
-                self.tx_error = Some(format!("mode send: {e}"));
-                self.mode_phase = ModePhase::Result {
+        let Some(key) = self.vehicles.selected() else {
+            self.set_cmd(|s| {
+                s.mode = ModePhase::Result {
                     mode,
                     result: ModeResult::Failed,
                     at: Instant::now(),
-                };
-            }
-        }
+                }
+            });
+            return;
+        };
+        self.request(Request::SetMode { key, mode });
     }
 
-    fn check_mode_timeout(&mut self) {
-        if let ModePhase::Waiting { mode, sent_at } = self.mode_phase
-            && ack_timed_out(sent_at, Instant::now())
-        {
-            self.mode_phase = ModePhase::Result {
-                mode,
-                result: ModeResult::TimedOut,
-                at: Instant::now(),
-            };
-        }
+    // Start a mission upload: MISSION_COUNT first, then answer MISSION_REQUEST*.
+    fn start_mission_upload(&mut self) {
+        let Some(key) = self.vehicles.selected() else {
+            self.set_cmd(|s| {
+                s.upload = MissionPhase::Result {
+                    result: MissionResult::Failed,
+                    at: Instant::now(),
+                }
+            });
+            return;
+        };
+        let items = self.selected_plan_items();
+        self.request(Request::UploadMission { key, items });
     }
 
-    // HOLD / RTL safety buttons — only when Connected and armed.
-    fn show_safety_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
-        self.check_mode_timeout();
-        let armed =
-            link == LinkState::Connected && self.last_base_mode.is_some_and(armed_from_base_mode);
-        let can_command = armed && !self.replay;
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_command, |ui| {
-                if ui
-                    .button("Hold")
-                    .on_hover_text("MAV_CMD_DO_SET_MODE → AUTO LOITER (hold position)")
-                    .clicked()
-                {
-                    self.send_mode_command(SafetyMode::Hold);
-                }
-                if ui
-                    .button("RTL")
-                    .on_hover_text("MAV_CMD_DO_SET_MODE → AUTO RTL (return to launch)")
-                    .clicked()
-                {
-                    self.send_mode_command(SafetyMode::Rtl);
+    // Send MAV_CMD_MISSION_START (from seq 0) after a successful upload.
+    fn start_mission(&mut self) {
+        let Some(key) = self.vehicles.selected() else {
+            self.set_cmd(|s| {
+                s.start = StartPhase::Result {
+                    result: MissionResult::Failed,
+                    at: Instant::now(),
                 }
             });
-        });
-        match self.mode_phase {
-            ModePhase::Waiting { mode, .. } => {
-                let what = match mode {
-                    SafetyMode::Hold => "HOLD",
-                    SafetyMode::Rtl => "RTL",
-                };
-                ui.colored_label(egui::Color32::YELLOW, format!("Waiting for {what} ACK…"));
-            }
-            ModePhase::Result { mode, result, at } => {
-                let what = match mode {
-                    SafetyMode::Hold => "Hold",
-                    SafetyMode::Rtl => "RTL",
-                };
-                let (color, text) = match result {
-                    ModeResult::Accepted => (egui::Color32::GREEN, format!("{what}: accepted")),
-                    ModeResult::Denied => (egui::Color32::RED, format!("{what}: denied")),
-                    ModeResult::Failed => (egui::Color32::RED, format!("{what}: failed")),
-                    ModeResult::TimedOut => (egui::Color32::YELLOW, format!("{what}: timeout")),
-                };
-                show_fading_result(ui, color, &text, at, Instant::now());
-            }
-            ModePhase::Idle => {}
-        }
+            return;
+        };
+        self.request(Request::StartMission { key });
     }
 
-    // Confirmation dialog + result line (called from the left panel)
-    fn show_arm_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
-        self.check_arm_timeout();
-
-        let link_connected = link == LinkState::Connected;
-        let armed = link_connected && self.last_base_mode.is_some_and(armed_from_base_mode);
-        let waiting = matches!(self.arm_phase, ArmPhase::Waiting { .. });
-        let (can_arm, can_disarm) = arm_buttons_enabled(
-            link_connected,
-            self.replay,
-            self.vehicle.load().is_some(),
-            armed,
-            waiting,
-        );
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_arm, |ui| {
-                if ui
-                    .button("Arm")
-                    .on_hover_text("Send MAV_CMD_COMPONENT_ARM_DISARM (arm)")
-                    .clicked()
-                {
-                    self.arm_phase = ArmPhase::Confirm(true);
-                }
-            });
-            ui.add_enabled_ui(can_disarm, |ui| {
-                if ui
-                    .button("Disarm")
-                    .on_hover_text("Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)")
-                    .clicked()
-                {
-                    self.arm_phase = ArmPhase::Confirm(false);
-                }
-            });
+    // Append to the bounded event log (cap keeps rendering O(1) per frame).
+    fn log_event(&mut self, severity: Severity, source: String, text: String) {
+        self.event_log.push_back(EventLogEntry {
+            at: Instant::now(),
+            severity,
+            source,
+            text,
         });
-        if self.replay {
-            ui.colored_label(egui::Color32::GRAY, "Commands disabled in replay");
-        }
-
-        // Result / progress line
-        match self.arm_phase {
-            ArmPhase::Waiting { arm, .. } => {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!("Waiting for {} ACK…", if arm { "ARM" } else { "DISARM" }),
-                );
-            }
-            ArmPhase::Result { arm, result, at } => {
-                let what = if arm { "Arm" } else { "Disarm" };
-                let (color, text) = match result {
-                    ArmResult::Accepted => (egui::Color32::GREEN, format!("{what}: accepted")),
-                    ArmResult::Denied => (egui::Color32::RED, format!("{what}: denied")),
-                    ArmResult::Failed => (egui::Color32::RED, format!("{what}: failed")),
-                    ArmResult::TimedOut => (egui::Color32::YELLOW, format!("{what}: timeout")),
-                };
-                show_fading_result(ui, color, &text, at, Instant::now());
-            }
-            _ => {}
-        }
-
-        // Modal-style confirmation (egui Window on the shared context)
-        if let ArmPhase::Confirm(arm) = self.arm_phase {
-            let mut open = true;
-            let mut confirmed = false;
-            let flying = is_flying(
-                self.direction_readout().ground_speed,
-                self.telemetry.relative_alt_m,
-            );
-            // Stronger wording when the vehicle is airborne (esp. disarm).
-            let title = match (arm, flying) {
-                (true, true) => "Arm while flying?",
-                (true, false) => "Arm vehicle?",
-                (false, true) => "Disarm while flying?",
-                (false, false) => "Disarm vehicle?",
-            };
-            let body = match (arm, flying) {
-                (true, true) => {
-                    "Vehicle reports airborne (speed/altitude). Arm MAV_CMD_COMPONENT_ARM_DISARM anyway?"
-                }
-                (true, false) => "Send MAV_CMD_COMPONENT_ARM_DISARM (arm)?",
-                (false, true) => {
-                    "VEHICLE IS AIRBORNE — disarm will cut motors in flight. Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?"
-                }
-                (false, false) => "Send MAV_CMD_COMPONENT_ARM_DISARM (disarm)?",
-            };
-            let response = egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ui.ctx(), |ui| {
-                    if flying {
-                        ui.colored_label(egui::Color32::from_rgb(255, 140, 0), body);
-                    } else {
-                        ui.label(body);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            confirmed = false;
-                            open = false;
-                        }
-                        let confirm_label = if arm {
-                            "Confirm"
-                        } else if flying {
-                            "Disarm anyway"
-                        } else {
-                            "Confirm"
-                        };
-                        if ui.button(confirm_label).clicked() {
-                            confirmed = true;
-                            open = false;
-                        }
-                    });
-                });
-            // Window closed with the X (or Esc): treat as cancel
-            if let Some(inner) = response
-                && inner.response.clicked()
-            {
-                open = false;
-            }
-            if confirmed {
-                self.send_arm_command(arm);
-            } else if !open {
-                self.arm_phase = ArmPhase::Idle;
-            }
-        }
-    }
-
-    // Mission plan controls: Plan toggle, waypoint count, Upload / Clear, status.
-    fn show_mission_ui(&mut self, ui: &mut egui::Ui, link: LinkState) {
-        self.check_mission_timeout();
-        let can_command = link == LinkState::Connected && !self.replay;
-        let uploading = matches!(
-            self.mission_phase,
-            MissionPhase::CountSent { .. } | MissionPhase::Transferring { .. }
-        );
-        let wire_count = self.mission_item_count();
-        let can_upload = upload_enabled(can_command, false, uploading, wire_count);
-
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(self.plan_mode, "Plan")
-                .on_hover_text("Left-click map to add waypoint, right-click to remove")
-                .clicked()
-            {
-                self.plan_mode = !self.plan_mode;
-            }
-            ui.label(format!(
-                "{} WP / {} items",
-                self.waypoints.len(),
-                wire_count
-            ));
-        });
-        if self.plan_mode {
-            ui.horizontal(|ui| {
-                ui.label("Alt (m)");
-                ui.add(
-                    egui::DragValue::new(&mut self.plan_alt_m)
-                        .range(1.0..=500.0)
-                        .speed(1.0)
-                        .suffix(" m"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.include_takeoff, "Takeoff")
-                    .on_hover_text("Prepend MAV_CMD_NAV_TAKEOFF at the first waypoint");
-                ui.checkbox(&mut self.include_rtl, "RTL")
-                    .on_hover_text("Append MAV_CMD_NAV_RETURN_TO_LAUNCH");
-            });
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 140, 0),
-                "Left-click add · right-click remove",
-            );
-        }
-
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(can_upload, |ui| {
-                if ui
-                    .button("Upload")
-                    .on_hover_text(if wire_count == 0 {
-                        "Add at least one waypoint before uploading"
-                    } else {
-                        "Send MISSION_COUNT + items to the vehicle"
-                    })
-                    .clicked()
-                {
-                    self.start_mission_upload();
-                }
-            });
-            if ui.button("Clear plan").clicked() {
-                self.waypoints.clear();
-                self.mission_phase = MissionPhase::Idle;
-                self.start_phase = StartPhase::Idle;
-            }
-        });
-
-        // Start only after a successful upload of the current plan
-        if can_command
-            && matches!(
-                self.mission_phase,
-                MissionPhase::Result {
-                    result: MissionResult::Accepted,
-                    ..
-                }
-            )
-            && matches!(
-                self.start_phase,
-                StartPhase::Idle | StartPhase::Result { .. }
-            )
-            && ui
-                .button("Start mission")
-                .on_hover_text("Send MAV_CMD_MISSION_START (seq 0)")
-                .clicked()
-        {
-            self.start_mission();
-        }
-        if !can_command && self.replay {
-            ui.colored_label(egui::Color32::GRAY, "Mission disabled in replay");
-        }
-
-        // Current WP only while the vehicle is actually in AUTO MISSION
-        if in_auto_mission(self.last_custom_mode)
-            && let Some(seq) = self.mission_current
-        {
-            ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Current WP: {seq}"));
-        }
-
-        match self.mission_phase {
-            MissionPhase::CountSent { .. } => {
-                ui.colored_label(egui::Color32::YELLOW, "Mission: waiting for request…");
-            }
-            MissionPhase::Transferring { sent, .. } => {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!(
-                        "Mission: transferring {sent}/{}…",
-                        self.mission_item_count()
-                    ),
-                );
-            }
-            MissionPhase::Result { result, at } => {
-                let (color, text) = match result {
-                    MissionResult::Accepted => {
-                        (egui::Color32::GREEN, "Mission: accepted".to_string())
-                    }
-                    MissionResult::Denied => (egui::Color32::RED, "Mission: denied".to_string()),
-                    MissionResult::Failed => (egui::Color32::RED, "Mission: failed".to_string()),
-                    MissionResult::TimedOut => {
-                        (egui::Color32::YELLOW, "Mission: timeout".to_string())
-                    }
-                };
-                show_fading_result(ui, color, &text, at, Instant::now());
-            }
-            MissionPhase::NoPlan => {
-                ui.colored_label(
-                    egui::Color32::RED,
-                    "Mission: no waypoints — enable Plan and left-click the map",
-                );
-            }
-            MissionPhase::Idle => {}
-        }
-
-        match self.start_phase {
-            StartPhase::Waiting { .. } => {
-                ui.colored_label(egui::Color32::YELLOW, "Start: waiting for ACK…");
-            }
-            StartPhase::Result { result, at } => {
-                let (color, text) = match result {
-                    MissionResult::Accepted => {
-                        (egui::Color32::GREEN, "Start: accepted".to_string())
-                    }
-                    MissionResult::Denied => (egui::Color32::RED, "Start: denied".to_string()),
-                    MissionResult::Failed => (egui::Color32::RED, "Start: failed".to_string()),
-                    MissionResult::TimedOut => {
-                        (egui::Color32::YELLOW, "Start: timeout".to_string())
-                    }
-                };
-                show_fading_result(ui, color, &text, at, Instant::now());
-            }
-            StartPhase::Idle => {}
+        while self.event_log.len() > EVENT_LOG_MAX {
+            self.event_log.pop_front();
         }
     }
 
@@ -1555,357 +1373,127 @@ impl GcsApp {
 }
 
 impl eframe::App for GcsApp {
+    // Last thing the UI thread does: flush the log and stop transport tasks
+    // before the process exits.
+    fn on_exit(&mut self) {
+        self.shutdown.trigger();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.drain_events();
-        self.update_rate();
-
-        egui::Panel::left("telemetry")
-            .default_size(SIDEBAR_DEFAULT_W)
-            .max_size(SIDEBAR_MAX_W)
-            .show(ui, |ui| {
-                ui.heading("Mini GCS");
-                if self.replay {
-                    ui.colored_label(egui::Color32::YELLOW, "REPLAY MODE");
-                }
-
-                // Battery first so a low pack is visible without scrolling
-                {
-                    let t = &self.telemetry;
-                    let bat_mark = stale_marker(t.last_battery, Instant::now());
-                    let volt = t.battery_voltage_mv.and_then(battery_voltage_v);
-                    let pct = t.battery_remaining_pct.and_then(battery_remaining_pct);
-                    let color = battery_color(pct);
-                    let text = match (volt, pct) {
-                        (Some(v), Some(p)) => format!("Batt: {v:.1} V ({p}%){bat_mark}"),
-                        (Some(v), None) => format!("Batt: {v:.1} V (UNKNOWN%){bat_mark}"),
-                        (None, Some(p)) => format!("Batt: UNKNOWN V ({p}%){bat_mark}"),
-                        (None, None) if t.last_battery.is_some() => {
-                            format!("Batt: UNKNOWN (raw sentinels){bat_mark}")
-                        }
-                        (None, None) => "Batt: UNKNOWN".to_string(),
-                    };
-                    ui.colored_label(color, text);
-                }
-
-                let link = link_state(self.last_heartbeat, &self.transport, Instant::now());
-                match link {
-                    LinkState::Waiting => {
-                        ui.colored_label(egui::Color32::GRAY, "Waiting for vehicle...")
-                    }
-                    LinkState::Connected => ui.colored_label(egui::Color32::GREEN, "Connected"),
-                    LinkState::Lost => ui.colored_label(egui::Color32::RED, "LINK LOST"),
-                    LinkState::Reconnecting => {
-                        ui.colored_label(egui::Color32::YELLOW, "Reconnecting...")
-                    }
-                    LinkState::ConnectionError => {
-                        ui.colored_label(egui::Color32::RED, "CONNECTION ERROR")
-                    }
-                };
-
-                // --- Status: armed + mode + command buttons ---
-                egui::CollapsingHeader::new("Status")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let connected = link == LinkState::Connected;
-                        let (armed_text, raw_bm) = armed_status(connected, self.last_base_mode);
-                        let armed_color = match armed_text {
-                            "ARMED" => egui::Color32::from_rgb(255, 140, 0),
-                            _ => egui::Color32::GRAY,
-                        };
-                        let armed_label = ui.colored_label(armed_color, armed_text);
-                        if let Some(bm) = raw_bm {
-                            armed_label
-                                .on_hover_text(format!("HEARTBEAT.base_mode = {bm} (0x{bm:02X})"));
-                        }
-
-                        // Friendly mode name; raw custom_mode only in the tooltip.
-                        // Unknown already embeds the raw value in the label.
-                        let mode_text = match (link, self.last_custom_mode) {
-                            (LinkState::Connected, Some(cm)) => {
-                                format!(
-                                    "Mode: {}",
-                                    flight_mode_label(&flight_mode_from_custom_mode(cm))
-                                )
-                            }
-                            _ => "Mode: UNKNOWN".to_string(),
-                        };
-                        let mode_label = ui.label(mode_text);
-                        if let Some(tip) = mode_tooltip(
-                            (link == LinkState::Connected)
-                                .then_some(self.last_custom_mode)
-                                .flatten(),
-                        ) {
-                            mode_label.on_hover_text(tip);
-                        } else if link != LinkState::Connected {
-                            mode_label.on_hover_text("No heartbeat received yet");
-                        }
-
-                        ui.separator();
-                        self.show_arm_ui(ui, link);
-                        ui.separator();
-                        self.show_safety_ui(ui, link);
-                    });
-
-                // --- Mission: plan / upload / start + live mission readouts ---
-                egui::CollapsingHeader::new("Mission")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        self.show_mission_ui(ui, link);
-                        ui.separator();
-                        let dirs = self.direction_readout();
-                        let pos_mark = stale_marker(self.telemetry.last_position, Instant::now());
-                        if in_auto_mission(self.last_custom_mode) {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(COLOR_BEARING, "MISSION BEARING");
-                                ui.label(fmt_angle(dirs.mission_bearing, pos_mark));
-                            });
-                            match (dirs.distance_m, dirs.wp_seq) {
-                                (Some(d), Some(seq)) => {
-                                    ui.label(format!("Dist to WP: {d:.0} m  (WP {seq}){pos_mark}"));
-                                }
-                                (Some(d), None) => {
-                                    ui.label(format!("Dist: {d:.0} m{pos_mark}"));
-                                }
-                                (None, Some(seq)) => {
-                                    ui.label(format!("Dist to WP: —  (WP {seq}){pos_mark}"));
-                                }
-                                (None, None) => {
-                                    ui.colored_label(
-                                        egui::Color32::GRAY,
-                                        "Mission bearing: — (no active WP)",
-                                    );
-                                }
-                            }
-                            if let Some((cur, total)) = dirs.progress {
-                                ui.label(format!("Mission progress: {cur}/{total}"));
-                            }
-                        } else {
-                            ui.colored_label(egui::Color32::GRAY, "No active mission");
-                        }
-                    });
-
-                // --- Attitude: horizon + roll/pitch/yaw + heading ---
-                egui::CollapsingHeader::new("Attitude")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let t = &self.telemetry;
-                        let att_mark = stale_marker(t.last_attitude, Instant::now());
-                        let att_fresh = t.last_attitude.is_some() && att_mark.is_empty();
-                        let (roll, pitch) = (t.roll_deg, t.pitch_deg);
-                        let horizon_rect = {
-                            let side = 120.0f32;
-                            let size = egui::vec2(side, side);
-                            let pos = ui.available_rect_before_wrap().left_top()
-                                + egui::vec2(((ui.available_width() - side) * 0.5).max(0.0), 4.0);
-                            egui::Rect::from_min_size(pos, size)
-                        };
-                        ui.allocate_space(egui::vec2(0.0, 128.0));
-                        draw_artificial_horizon(ui.painter(), horizon_rect, roll, pitch, att_fresh);
-                        ui.label(format!("Roll:  {roll:.1}°{att_mark}"));
-                        ui.label(format!("Pitch: {pitch:.1}°{att_mark}"));
-                        ui.label(format!("Yaw:   {:.1}°{att_mark}", t.yaw_deg));
-                        let dirs = self.direction_readout();
-                        ui.horizontal(|ui| {
-                            ui.colored_label(COLOR_HEADING, "HEADING");
-                            ui.label(fmt_angle(dirs.heading, att_mark));
-                        });
-                    });
-
-                // --- Position: lat/lon/alt, track, speeds, altitude plot ---
-                egui::CollapsingHeader::new("Position")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let t = &self.telemetry;
-                        let pos_mark = stale_marker(t.last_position, Instant::now());
-                        ui.label(format!("Lat: {:.6}{pos_mark}", t.lat));
-                        ui.label(format!("Lon: {:.6}{pos_mark}", t.lon));
-                        ui.label(format!("Alt (AMSL): {:.1} m{pos_mark}", t.alt_m));
-                        let dirs = self.direction_readout();
-                        ui.horizontal(|ui| {
-                            ui.colored_label(COLOR_TRACK, "GROUND TRACK");
-                            ui.label(fmt_angle(dirs.track, pos_mark));
-                        });
-                        match (dirs.ground_speed, dirs.vert_speed) {
-                            (Some(h), Some(v)) => {
-                                ui.label(format!("Horiz: {h:.2} m/s  Vert: {v:+.2}{pos_mark}"));
-                            }
-                            _ => {
-                                ui.colored_label(egui::Color32::GRAY, "Speed: UNKNOWN");
-                            }
-                        }
-
-                        ui.separator();
-                        ui.label("Relative altitude (m AGL), last 60 s");
-                        let now = self.started.elapsed().as_secs_f64();
-                        let points = seconds_ago_points(&self.altitude, now);
-                        let y_values: Vec<f64> = points.iter().map(|p| p[1]).collect();
-                        let (y_lo, y_hi) = altitude_y_bounds(&y_values);
-                        Plot::new("altitude")
-                            .height(180.0)
-                            .x_axis_label("t (s ago)")
-                            .y_axis_label("rel alt (m)")
-                            .default_x_bounds(-ALT_PLOT_WINDOW_SECS, 0.0)
-                            .default_y_bounds(y_lo, y_hi)
-                            .show(ui, |plot| {
-                                plot.line(Line::new("relative altitude", PlotPoints::from(points)));
-                            });
-                    });
-
-                // --- Diagnostics: errors, throughput, queue drops ---
-                egui::CollapsingHeader::new("Diagnostics")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if let Some(err) = &self.transport_error {
-                            ui.colored_label(egui::Color32::RED, format!("Error: {err}"));
-                        }
-                        if let Some(err) = &self.tx_error {
-                            ui.colored_label(egui::Color32::RED, format!("TX error: {err}"));
-                        }
-                        ui.label(format!("Msgs/s: {:.0}", self.msg_per_sec));
-                        // Drops are discrete (critical) queue overflows only. Attitude/
-                        // Position are latest-value coalesced and never counted here.
-                        ui.label(format!(
-                            "Queue drops: {} (hb {} / other {})",
-                            self.stats.dropped.load(Ordering::Relaxed),
-                            self.stats.dropped_heartbeat.load(Ordering::Relaxed),
-                            self.stats.dropped_other.load(Ordering::Relaxed),
-                        ));
-                        ui.colored_label(
-                            egui::Color32::GRAY,
-                            "Hint: expand Status / Mission for command controls",
-                        );
-                    });
-            });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            if !self.telemetry.has_fix {
-                // No map until a real position arrives: never fall back to (0, 0)
-                ui.centered_and_justified(|ui| {
-                    ui.colored_label(egui::Color32::GRAY, "Waiting for GPS position fix...");
-                });
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.hyperlink_to(
-                    "© OpenStreetMap contributors",
-                    "https://www.openstreetmap.org/copyright",
-                );
-                if ui.button("Recenter").clicked() {
-                    self.map_memory.follow_my_position();
-                }
-                if ui
-                    .button("Clear trail")
-                    .on_hover_text("Remove the breadcrumb path drawn on the map")
-                    .clicked()
-                {
-                    self.breadcrumb.clear();
-                }
-            });
-            let t = &self.telemetry;
-            let position = lon_lat(t.lon, t.lat);
-            let map = ui.add(Map::new(
-                Some(&mut self.tiles),
-                &mut self.map_memory,
-                position,
-            ));
-            // Project the real vehicle coordinates onto the map viewport so the
-            // marker stays at its geographical location even when the map is panned.
-            let projector = walkers::Projector::new(map.rect, &self.map_memory, position);
-            let screen_pos = projector.project(position);
-            let origin = egui::Pos2::new(screen_pos.x, screen_pos.y);
-            let painter = ui.painter_at(map.rect);
-            draw_breadcrumb(&painter, &projector, &self.breadcrumb);
-            draw_mission(&painter, &projector, &self.waypoints);
-            // Home marker: first valid fix (see `GcsApp::home`)
-            if let Some(home) = self.home {
-                let hp = projector.project(lon_lat(home[1], home[0]));
-                let home_pos = egui::Pos2::new(hp.x, hp.y);
-                painter.circle_filled(home_pos, 6.0, COLOR_HOME);
-                painter.circle_stroke(home_pos, 7.5, egui::Stroke::new(1.5, egui::Color32::BLACK));
-                painter.text(
-                    home_pos + egui::vec2(10.0, -6.0),
-                    egui::Align2::LEFT_CENTER,
-                    "Home",
-                    egui::FontId::proportional(11.0),
-                    COLOR_HOME,
-                );
-            }
-
-            // Three independent directions on the map (heading = aircraft marker)
-            let dirs = self.direction_readout();
-            let now = Instant::now();
-            let att_fresh =
-                stale_marker(t.last_attitude, now).is_empty() && t.last_attitude.is_some();
-            let pos_fresh =
-                stale_marker(t.last_position, now).is_empty() && t.last_position.is_some();
-            if pos_fresh && let Some(track) = dirs.track {
-                draw_bearing_ray(&painter, origin, track, 40.0, COLOR_TRACK, "GS");
-            }
-            if pos_fresh
-                && let Some(bearing) = dirs.mission_bearing
-                && in_auto_mission(self.last_custom_mode)
-            {
-                draw_bearing_ray(&painter, origin, bearing, 48.0, COLOR_BEARING, "WP");
-            }
-            if att_fresh {
-                draw_vehicle(&painter, origin, t.yaw_deg);
-            } else {
-                // No fresh heading: grey placeholder so the marker does not
-                // freeze on a stale yaw while still showing position.
-                painter.circle_filled(origin, 5.0, egui::Color32::GRAY);
-            }
-            draw_map_legend(
-                &painter,
-                map.rect,
-                in_auto_mission(self.last_custom_mode),
-                self.breadcrumb.len() >= 2,
-                !self.waypoints.is_empty(),
-                self.home.is_some(),
-            );
-
-            // Plan mode: primary click adds a waypoint, secondary removes the nearest
-            if self.plan_mode {
-                if map.clicked_by(egui::PointerButton::Primary)
-                    && let Some(pos) = map.interact_pointer_pos()
-                {
-                    let geo = projector.unproject(pos.to_vec2());
-                    // walkers Position: x() = lon, y() = lat
-                    if valid_gps(geo.y(), geo.x()) {
-                        self.waypoints.push(Waypoint {
-                            lat: geo.y(),
-                            lon: geo.x(),
-                            alt_m: self.plan_alt_m,
-                        });
-                    }
-                }
-                if map.clicked_by(egui::PointerButton::Secondary)
-                    && let Some(pos) = map.interact_pointer_pos()
-                {
-                    let projected: Vec<(f32, f32)> = self
-                        .waypoints
-                        .iter()
-                        .map(|wp| {
-                            let v = projector.project(lon_lat(wp.lon, wp.lat));
-                            (v.x, v.y)
-                        })
-                        .collect();
-                    if let Some(idx) =
-                        nearest_waypoint_screen((pos.x, pos.y), &projected, WP_REMOVE_RADIUS_PX)
-                    {
-                        self.waypoints.remove(idx);
-                    }
-                }
-            }
-        });
-
-        // About 30 FPS: redraw every 33 ms
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        layout::show(self, ui);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(sysid: u8) -> VehicleKey {
+        VehicleKey {
+            endpoint: EndpointId::MAIN,
+            sysid,
+        }
+    }
+
+    fn app() -> GcsApp {
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let (requests, _requests_rx) = mpsc::channel();
+        GcsApp::new(
+            rx,
+            Arc::new(Stats::default()),
+            egui::Context::default(),
+            true,
+            requests,
+            Arc::new(Mutex::new(CommandState::default())),
+            Arc::new(LatestStore::default()),
+            Arc::new(Shutdown::new()),
+        )
+    }
+
+    #[test]
+    fn closing_the_app_fires_the_shutdown_hooks() {
+        let mut app = app();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counted = Arc::clone(&fired);
+        app.shutdown.on_shutdown(move || {
+            counted.store(true, Ordering::SeqCst);
+        });
+        assert!(!fired.load(Ordering::SeqCst));
+        eframe::App::on_exit(&mut app);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "on_exit must trigger shutdown"
+        );
+        // Idempotent: a second exit does not run hooks again
+        eframe::App::on_exit(&mut app);
+        assert!(fired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn vehicle_key_ignores_gcs_and_unidentified_sysids() {
+        assert_eq!(GcsApp::vehicle_key(Scope::vehicle(key(1))), Some(key(1)));
+        assert!(GcsApp::vehicle_key(Scope::vehicle(key(0))).is_none());
+        assert!(GcsApp::vehicle_key(Scope::vehicle(key(255))).is_none());
+        assert!(GcsApp::vehicle_key(Scope::endpoint(EndpointId::MAIN)).is_none());
+    }
+
+    // The core multi-vehicle rule: link events stay on the endpoint, vehicle
+    // events open exactly their own entry, and no entry ever sees another's
+    // telemetry.
+    #[test]
+    fn events_are_routed_by_scope_and_vehicles_stay_isolated() {
+        let mut app = app();
+
+        // Link state belongs to the endpoint, not to a vehicle
+        app.apply_event(Event::now(
+            Scope::endpoint(EndpointId::MAIN),
+            TelemetryEvent::Transport(TransportEvent::Up),
+        ));
+        assert!(app.vehicles.is_empty());
+        assert_eq!(
+            app.endpoints
+                .get(&EndpointId::MAIN)
+                .map(|s| s.state.clone()),
+            Some(TransportState::Up)
+        );
+
+        // Two vehicles on one endpoint: two entries, first one selected
+        app.apply_event(Event::now(
+            Scope::vehicle(key(1)),
+            TelemetryEvent::Heartbeat {
+                base_mode: Some(157),
+                custom_mode: Some(4_194_304),
+            },
+        ));
+        app.apply_event(Event::now(
+            Scope::vehicle(key(2)),
+            TelemetryEvent::Heartbeat {
+                base_mode: Some(29),
+                custom_mode: None,
+            },
+        ));
+        assert_eq!(app.vehicles.len(), 2);
+        assert_eq!(app.vehicles.selected(), Some(key(1)));
+        assert_eq!(app.vehicles.get(key(1)).unwrap().last_base_mode, Some(157));
+        assert_eq!(app.vehicles.get(key(2)).unwrap().last_base_mode, Some(29));
+        assert_eq!(
+            app.vehicles.get(key(1)).unwrap().last_custom_mode,
+            Some(4_194_304)
+        );
+        assert_eq!(app.vehicles.get(key(2)).unwrap().last_custom_mode, None);
+
+        // A GCS (255) and an unidentified (0) sysid never open an entry
+        for sysid in [0u8, 255] {
+            app.apply_event(Event::now(
+                Scope::vehicle(key(sysid)),
+                TelemetryEvent::Heartbeat {
+                    base_mode: None,
+                    custom_mode: None,
+                },
+            ));
+        }
+        assert_eq!(app.vehicles.len(), 2);
+    }
 
     #[test]
     fn result_fade_is_full_then_linear_then_hidden() {
@@ -1947,20 +1535,14 @@ mod tests {
 
     #[test]
     fn battery_color_thresholds_match_operator_expectations() {
-        // >50 green, 20–50 yellow, <20 red, unknown gray
-        assert_eq!(
-            battery_color(Some(100)),
-            egui::Color32::from_rgb(0, 230, 118)
-        );
-        assert_eq!(
-            battery_color(Some(51)),
-            egui::Color32::from_rgb(0, 230, 118)
-        );
-        assert_eq!(battery_color(Some(50)), egui::Color32::YELLOW);
-        assert_eq!(battery_color(Some(20)), egui::Color32::YELLOW);
-        assert_eq!(battery_color(Some(19)), egui::Color32::RED);
-        assert_eq!(battery_color(Some(0)), egui::Color32::RED);
-        assert_eq!(battery_color(None), egui::Color32::GRAY);
+        // >50 success, 20–50 warning, <20 danger, unknown muted (theme tokens)
+        assert_eq!(battery_color(Some(100)), theme::SUCCESS);
+        assert_eq!(battery_color(Some(51)), theme::SUCCESS);
+        assert_eq!(battery_color(Some(50)), theme::WARNING);
+        assert_eq!(battery_color(Some(20)), theme::WARNING);
+        assert_eq!(battery_color(Some(19)), theme::DANGER);
+        assert_eq!(battery_color(Some(0)), theme::DANGER);
+        assert_eq!(battery_color(None), theme::TEXT_2);
     }
 
     #[test]
@@ -2508,5 +2090,187 @@ mod tests {
         // Observed live: disarmed=29, armed=157
         assert!(!armed_from_base_mode(29));
         assert!(armed_from_base_mode(157));
+    }
+
+    #[test]
+    fn command_names_cover_the_operational_set() {
+        assert_eq!(command_name(400), "Arm/disarm");
+        assert_eq!(command_name(176), "Set mode");
+        assert_eq!(command_name(300), "Mission start");
+        assert_eq!(command_name(9999), "Command 9999");
+    }
+
+    #[test]
+    fn command_ack_severity_follows_mav_result() {
+        let (sev, text) = command_ack_entry(400, 0);
+        assert_eq!(sev, Severity::Info);
+        assert!(text.contains("accepted"));
+        for rejected in [1u8, 2, 3] {
+            let (sev, _) = command_ack_entry(400, rejected);
+            assert_eq!(sev, Severity::Warning, "result {rejected}");
+        }
+        let (sev, _) = command_ack_entry(400, 4);
+        assert_eq!(sev, Severity::Error);
+    }
+
+    #[test]
+    fn mission_ack_zero_is_info_and_everything_else_is_error() {
+        assert_eq!(mission_ack_entry(0).0, Severity::Info);
+        assert_eq!(mission_ack_entry(6).0, Severity::Error);
+    }
+
+    #[test]
+    fn scope_source_names_the_route() {
+        assert_eq!(scope_source(&Scope::Endpoint(EndpointId(3))), "EP 3");
+        assert_eq!(
+            scope_source(&Scope::Vehicle(VehicleKey {
+                endpoint: EndpointId::MAIN,
+                sysid: 1
+            })),
+            "SYS 1"
+        );
+    }
+
+    #[test]
+    fn mission_status_follows_the_plan_and_command_state() {
+        let idle = CommandState::default();
+        // Empty plan, not editing → NO PLAN.
+        assert_eq!(
+            mission_status_of(false, 0, &idle, false),
+            MissionStatus::NoPlan
+        );
+        // Plan toggle wins over everything.
+        assert_eq!(
+            mission_status_of(true, 5, &idle, false),
+            MissionStatus::Editing
+        );
+        // Plan present, nothing in flight → IDLE (Ready requires a prior accept).
+        assert_eq!(
+            mission_status_of(false, 3, &idle, false),
+            MissionStatus::Idle
+        );
+        // AUTO MISSION running → RUNNING.
+        assert_eq!(
+            mission_status_of(false, 3, &idle, true),
+            MissionStatus::Running
+        );
+
+        let k = key(1);
+        let uploading = CommandState {
+            upload: MissionPhase::CountSent {
+                key: k,
+                sent_at: Instant::now(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            mission_status_of(false, 3, &uploading, false),
+            MissionStatus::Uploading
+        );
+
+        let starting = CommandState {
+            start: StartPhase::Waiting {
+                key: k,
+                sent_at: Instant::now(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            mission_status_of(false, 3, &starting, false),
+            MissionStatus::Starting
+        );
+
+        let ready = CommandState {
+            upload: MissionPhase::Result {
+                result: MissionResult::Accepted,
+                at: Instant::now(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            mission_status_of(false, 3, &ready, false),
+            MissionStatus::Ready
+        );
+    }
+
+    #[test]
+    fn global_health_prioritizes_link_faults_over_battery() {
+        let none = HashMap::new();
+        // No vehicle is its own state, not "ok".
+        assert_eq!(
+            global_health_of(false, &none, LinkState::Waiting, None),
+            Health::NoVehicle
+        );
+        // Healthy everything → Ok.
+        assert_eq!(
+            global_health_of(true, &none, LinkState::Connected, Some(90)),
+            Health::Ok
+        );
+        // Battery below 20 warns.
+        assert_eq!(
+            global_health_of(true, &none, LinkState::Connected, Some(15)),
+            Health::Warning
+        );
+        // A failed endpoint outranks a healthy battery.
+        let mut endpoints = HashMap::new();
+        endpoints.insert(
+            EndpointId::MAIN,
+            EndpointStatus {
+                state: TransportState::Failed,
+                error: Some("boom".into()),
+                tx_error: None,
+            },
+        );
+        assert_eq!(
+            global_health_of(true, &endpoints, LinkState::Connected, Some(90)),
+            Health::Error
+        );
+        // Lost link outranks battery too.
+        assert_eq!(
+            global_health_of(true, &none, LinkState::Lost, Some(90)),
+            Health::Error
+        );
+        // Reconnecting is a caution.
+        assert_eq!(
+            global_health_of(true, &none, LinkState::Reconnecting, Some(90)),
+            Health::Warning
+        );
+    }
+
+    #[test]
+    fn event_log_is_bounded_and_keeps_order() {
+        let mut app = app();
+        for i in 0..(EVENT_LOG_MAX + 25) {
+            app.log_event(Severity::Info, "EP 0".into(), format!("event {i}"));
+        }
+        assert_eq!(app.event_log.len(), EVENT_LOG_MAX);
+        // Oldest surviving entry is the first one that fit; newest is last.
+        assert_eq!(app.event_log.front().unwrap().text, "event 25");
+        assert_eq!(
+            app.event_log.back().unwrap().text,
+            format!("event {}", EVENT_LOG_MAX + 24)
+        );
+    }
+
+    #[test]
+    fn transport_transitions_are_logged_once_per_change() {
+        let mut app = app();
+        let scope = Scope::Endpoint(EndpointId::MAIN);
+        let up = Event {
+            scope,
+            received_at: Instant::now(),
+            kind: TelemetryEvent::Transport(TransportEvent::Up),
+        };
+        app.apply_event(up.clone());
+        app.apply_event(up.clone()); // duplicate must not log twice
+        app.apply_event(Event {
+            scope,
+            received_at: Instant::now(),
+            kind: TelemetryEvent::Transport(TransportEvent::Failed("link down".into())),
+        });
+        let texts: Vec<&str> = app.event_log.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["Link up", "link down"]);
+        assert_eq!(app.event_log[0].severity, Severity::Info);
+        assert_eq!(app.event_log[1].severity, Severity::Error);
     }
 }
