@@ -1,33 +1,42 @@
 # Mini GCS
 
-A small desktop ground-control station written in Rust. It connects to a MAVLink
-vehicle (or PX4 SITL), shows live telemetry on a map, records a JSONL flight log,
-and can replay that log without a vehicle.
+A small desktop ground-control station written in Rust. It connects to one or
+more MAVLink endpoints (or PX4 SITL), shows live telemetry on a map, records a
+JSONL flight log, and can replay that log without a vehicle.
 
 ## Screenshot
 
-![Mini GCS live against PX4 SITL](docs/screenshot.png)
+![Mini GCS three-column layout](docs/screenshot.png)
 
-Captured live on this machine (X11 `:1`, `xwd` → PNG) while
-`./target/release/mini-gcs udpout:127.0.0.1:18570` was connected to the
-`px4-sitl` Docker container. Visible in the frame:
+Captured on this machine (X11 `:1`, `xwd` → PNG) while replaying
+[`samples/flight-sample.jsonl`](samples/flight-sample.jsonl). The window is
+split into:
 
-- **Sidebar (collapsible):** battery at top (green/yellow/red by %), link state,
-  Status (ARMED + friendly mode name; Arm/Disarm, Hold/RTL), Mission
-  (plan/upload/start + live bearing/dist/progress), Attitude (horizon), Position
-  (lat/lon/alt, ground track, relative-altitude plot), Diagnostics (collapsed).
-- **Map:** vehicle marker + heading ray, blue breadcrumb trail, orange planned
-  path with numbered waypoints, yellow Home marker, Recenter / Clear trail, and
-  a legend for Trail / Planned path / Home.
+- **Top bar:** app name + LIVE/REPLAY badge, endpoint / vehicle / GPS status,
+  global health badge, telemetry-drawer toggle, settings.
+- **Left column:** FLEET (one card per vehicle — link dot, flight mode,
+  battery; click to select), MISSION (status badge, plan counters, upload),
+  CONTROL (arm/disarm, Hold/RTL), collapsible Diagnostics.
+- **Center:** map with vehicle marker + heading ray, breadcrumb trail, planned
+  path with numbered waypoints, Home marker; zoom / Recenter / Fit mission /
+  Clear trail, Trail/Path toggles and a Street/Topo layer switch.
+- **Right column:** link age, battery, artificial horizon, flight-data cards
+  (altitudes, speeds, ground track, position, GPS). Stale values render as `—`.
+- **Bottom drawer** (collapsible via the top-bar toggle): 60 s charts for
+  relative altitude, ground speed and battery, or the Event log with severity
+  colours (transport transitions, command/mission ACKs; capped at 200 rows).
 
-A second capture of the decorated window is in
+![Telemetry drawer](docs/screenshot-drawer.png)
+
+A capture of the decorated window is in
 [`docs/screenshot-window.png`](docs/screenshot-window.png).
 
 ## Features
 
-- Live MAVLink link over UDP (`udpin` / `udpout`), reconnect with backoff
+- Live MAVLink link over UDP (`udpin` / `udpout`), one endpoint per argument, reconnect with backoff
 - GCS heartbeat TX (1 Hz) so PX4 marks the link healthy
 - Map with vehicle marker, breadcrumb trail, one-shot follow on first GPS fix, Recenter / Clear trail buttons
+- Map layers: OpenStreetMap streets or OpenTopoMap, switched at runtime
 - Map legend: heading, ground track, mission bearing, trail, planned path, Home
 - Arrival-timestamped events (queue backlog cannot fake `LINK LOST`)
 - JSONL flight logging to `logs/flight-<unix>.jsonl` + `--replay` mode
@@ -37,8 +46,9 @@ A second capture of the decorated window is in
 - Flight mode from `HEARTBEAT.custom_mode` (PX4 main/sub bits; `Unknown (raw: N)` otherwise) — raw value in tooltip
 - Artificial horizon (roll/pitch attitude indicator) with stale/unknown state
 - Ground speeds from `GLOBAL_POSITION_INT` and battery from `SYS_STATUS` (colour-coded)
-- Relative-altitude plot (AGL, last 60 s, min 2 m y-span, x = seconds ago)
-- Collapsible sidebar sections: Status / Mission / Attitude / Position / Diagnostics
+- Fleet panel: one card per (endpoint, sysid) with link dot, mode and battery; click to select
+- Top bar health badge (Nominal / Warning / Error) aggregated from link, endpoints and battery
+- Bottom drawer with 60 s charts (relative altitude, ground speed, battery) and an event log
 - Mission planning: left-click to add waypoints at the chosen AGL altitude (1–500 m, default 50 m), right-click to remove nearest
 - Optional takeoff + RTL mission items (`Plan` form toggles) and configurable mission altitude
 - Mission upload: `MISSION_COUNT` → answer `MISSION_REQUEST_INT` with `MISSION_ITEM_INT` → `MISSION_ACK` (accepted / denied / failed / timeout); Upload disabled at 0 WP
@@ -69,7 +79,7 @@ cargo run --release -- udpout:127.0.0.1:18570
 ```
 
 ```bash
-# Replay a recorded log (no vehicle, no GCS heartbeat TX, REPLAY MODE banner)
+# Replay a recorded log (no vehicle, no GCS heartbeat TX, REPLAY badge in the top bar)
 cargo run --release -- --replay samples/flight-sample.jsonl
 ```
 
@@ -77,15 +87,15 @@ CLI:
 
 | Form | Meaning |
 |------|---------|
-| `mini-gcs [endpoint]` | MAVLink endpoint (default `udpin:0.0.0.0:14550`) |
+| `mini-gcs [endpoint...]` | one or more MAVLink endpoints (default `udpin:0.0.0.0:14550`) |
 | `mini-gcs --replay <file>` | Replay a JSONL log in a loop |
-| both | Endpoint is ignored while replaying |
+| both | Endpoints are ignored while replaying |
 
 ## Record and replay
 
 - **Record:** in live mode the receiver writes `logs/flight-<unix>.jsonl`
   (one JSON object per line: `t_ms` + event) *before* handing the event to the
-  UI, so UI drops never lose log data. `logs/` is gitignored.
+  UI, so UI drops never lose log data.
 - **Replay:** `--replay <file>` reads the file (skipping damaged lines), sends
   events at their recorded gaps, loops forever, and re-stamps `received_at` at
   send time. Commands and heartbeat TX are disabled.
@@ -102,40 +112,58 @@ cargo test record_sample_log -- --ignored --nocapture
 
 ```mermaid
 flowchart TB
-    subgraph threads [Threads]
+    subgraph io [I/O tasks and threads]
         RX[spawn_receiver<br/>connect / recv / parse / log]
         TX[spawn_sender<br/>GCS heartbeat 1 Hz]
         RP[spawn_replayer<br/>--replay only]
+        SVC[command service<br/>ACK bookkeeping + timeouts]
+        LOG[log writer thread]
         UI[eframe GcsApp<br/>~30 FPS UI thread]
     end
 
     subgraph shared [Shared state]
         SC[SharedConn<br/>Mutex Option Arc Connection]
         ST[Stats atomics<br/>received / dropped]
-        VID[VehicleId sysid]
+        LS[LatestStore<br/>newest sample per vehicle]
+        VR[VehicleRegistry<br/>per-vehicle state]
     end
 
-    CH["sync_channel 256<br/>Event received_at + kind<br/>try_send / drop on full"]
+    CH["sync_channel 256<br/>discrete events<br/>try_send / drop on full"]
 
-    RX -->|log first| LOG[(logs/*.jsonl)]
-    RX -->|forward| CH
+    RX -->|LogHandle write| LOG
+    RX -->|forward latest-value| LS
+    RX -->|forward discrete| CH
     RP -->|forward stamped now| CH
-    CH --> UI
-    TX -->|send heartbeat| SC
+    LS -->|pull newest| UI
+    CH -->|drain| UI
+    UI -->|mutate one vehicle| VR
+    UI -->|Request channel| SVC
+    SVC -->|send_message| SC
+    TX -->|heartbeat| SC
     RX -->|install / clear| SC
-    UI -->|send_message arm/disarm| SC
-    RX -->|store sysid| VID
-    UI -->|read counters| ST
 ```
+
+Transport tasks run on a shared multi-thread Tokio runtime; the command
+service and the UI stay on plain threads and cross boundaries through
+`runtime::forward` — high-rate Attitude/Position coalesce into `LatestStore`,
+everything else goes through the bounded queue. Delivery rules and invariants
+are written up in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Module roles:
 
 | Module | Responsibility |
 |--------|----------------|
-| `src/telemetry/` | Pure types & logic: events, parse, link state, GPS checks |
-| `src/mavlink/` | Threads + I/O: receiver, heartbeat sender, CLI, arm + mission builders |
-| `src/logging/` | JSONL writer and replayer |
-| `src/ui/` | egui panels, artificial horizon, map + breadcrumb + plan mode, arm/mission dialogs |
+| `src/ids.rs` | `EndpointId` / `VehicleKey` / `Scope` — the routing vocabulary |
+| `src/telemetry/` | Pure types & logic: events, parse, link state, GPS checks, latest-value store |
+| `src/protocol/` | MAVLink wire encoding: command and mission messages |
+| `src/transport/` | Tokio tasks: connect, recv, parse, log, heartbeat TX |
+| `src/runtime/` | Delivery rules across threads: coalesced latest-values vs bounded event queue |
+| `src/commands/` | Arm / safety-mode flows and the shared command state |
+| `src/mission/` | Plan, upload state machine, start flow |
+| `src/vehicle/` | Per-vehicle state + registry (vehicles stay isolated) |
+| `src/app/` | CLI parsing and service spawning |
+| `src/logging/` | JSONL writer thread (`LogHandle`) and the replayer |
+| `src/ui/` | egui: top bar, panels, widgets, theme, map centre, bottom drawer |
 | `src/main.rs` | Wiring + PX4 SITL integration tests (`#[ignore]`) |
 
 ## Measured numbers (real run)
@@ -168,13 +196,12 @@ cargo test px4_sitl_mission_start -- --ignored
 
 - **Mission planning is basic:** altitude is global (not per-waypoint), takeoff uses default params, no land/loiter items, no parameter editing.
 - **`MAV_CMD_MISSION_START` can return DENIED** when PX4 is not ready (not armed / not AUTO) — the UI surfaces the real `COMMAND_ACK`, never invents success.
-- **Single vehicle:** first heartbeat’s system id wins; no multi-vehicle list.
+- **Fleet is keyed by endpoint + sysid:** several endpoints and vehicles are listed and routed independently, but map, planner and controls always act on the selected card.
 - **Arm button needs a known vehicle sysid** (from a heartbeat) and `Connected` link.
 - **Replay is not a simulator:** it only re-drives the UI; no commands out.
 - **Sample log is ~21 s, not 30 s** — full-rate 30 s exceeded the 200 KB budget.
-- **JSONL/replay were added in this branch** (they did not exist in the original code).
 - **CI not executed on GitHub in this environment** — the workflow is written and
   the same three commands pass locally; Actions itself was not run here.
 - **Home marker is the first valid GPS fix**, not a parsed `HOME_POSITION`
   message (that MAVLink message is not yet wired on SITL).
-- Map tiles require network access (OpenStreetMap via `walkers`).
+- Map tiles require network access (OpenStreetMap / OpenTopoMap via `walkers`).
